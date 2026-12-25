@@ -1,0 +1,187 @@
+namespace githttp
+
+/// A repository with history in `dir`: six commits that each change one large file a little
+/// (so packs hold chains of deltas), a small file, an executable, and an annotated tag.
+priv fn history(dir: str) needs { std.sys.Process, std.sys.Fs } fails { githttp.testing.ScriptFailed } {
+    githttp.testing.init(dir)?
+    let _ = githttp.testing.sh(dir, "for i in 1 2 3 4 5 6; do seq 1 3000 > big.txt; echo \"change $$i\" >> big.txt; mkdir -p d; echo $$i > d/n.txt; printf '#!/bin/sh\\n' > run.sh; chmod +x run.sh; git add -A && git commit -q -m \"c$$i\"; done && git tag -a v1 -m 'tag one'")?
+}
+
+/// Every object of `dir`'s repository, packed by `git pack-objects` with `flags`.
+priv fn packed(dir: str, flags: str) -> Vec<u8> needs { std.sys.Process } fails { githttp.testing.ScriptFailed } {
+    githttp.testing.sh(dir, "git rev-list --objects --all | cut -d' ' -f1 | git pack-objects --stdout -q ${flags}")?
+}
+
+/// The ids `git rev-list --objects --all` lists, sorted.
+priv fn all_ids(dir: str) -> Vec<str> needs { std.sys.Process } fails { githttp.testing.ScriptFailed } {
+    let out = githttp.testing.sh(dir, "git rev-list --objects --all | cut -d' ' -f1 | sort -u")?
+    std.text.from_utf8_lossy(out.view_of()).trim().lines()
+}
+
+priv fn ids_of(p: githttp.Pack) -> Vec<str> {
+    let ids: Vec<str> = []
+    for o in p.objects() { ids.push(o.id().hex()) }
+    ids.sort()
+    ids.dedup()
+    ids
+}
+
+/// Whether `pack` (as git wrote it) has at least one entry of type `code` (6 OFS_DELTA, 7 REF_DELTA).
+priv fn has_entry_type(dir: str, flags: str, code: str) -> bool needs { std.sys.Process } fails { githttp.testing.ScriptFailed } {
+    let out = githttp.testing.sh(dir, "git rev-list --objects --all | cut -d' ' -f1 | git pack-objects -q ${flags} p >/dev/null && git verify-pack -v p-*.pack | grep -c ' ${code} ' || true; rm -f p-*")?
+    std.text.from_utf8_lossy(out.view_of()).trim() != "0"
+}
+
+test "pack: git's own packs parse whole, with OFS_DELTA and with REF_DELTA, every object id as git has it" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("githttp-pack")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        history(dir)?
+        let expected = all_ids(dir)?
+        assert expected.len() > 20
+        let ofs = githttp.parse_pack(packed(dir, "--delta-base-offset")?, githttp.Limits {})?
+        assert ids_of(ofs) == expected
+        let refs = githttp.parse_pack(packed(dir, "")?, githttp.Limits {})?
+        assert ids_of(refs) == expected
+        // The packs did hold deltas of each kind (`verify-pack` names them by base kind).
+        let kinds = githttp.testing.sh(dir, "git rev-list --objects --all | cut -d' ' -f1 | git pack-objects -q --delta-base-offset p >/dev/null && git verify-pack -v p-*.pack | awk 'NF==7' | wc -l; rm -f p-*")?
+        assert std.text.from_utf8_lossy(kinds.view_of()).trim() != "0"
+        let tags: u64 = 0
+        let commits: u64 = 0
+        for o in ofs.objects() {
+            if o.kind() == .Tag { tags += 1 }
+            if o.kind() == .Commit { commits += 1 }
+        }
+        assert tags == 1 && commits == 6
+        // The data is git's: the big file of the last commit.
+        let head_big = std.text.from_utf8_lossy(githttp.testing.sh(dir, "git rev-parse HEAD:big.txt")?.view_of()).trim()
+        let id = githttp.ObjectId.parse(head_big) ?? fail std.NotFound {}
+        let blob = ofs.find(id) ?? fail std.NotFound {}
+        assert std.text.from_utf8_lossy(blob.data()).ends_with("3000\nchange 6\n")
+        assert ofs.contains(id) && refs.contains(id)
+    }
+}
+
+/// `pack` with its trailing checksum made right again.
+priv fn rechecksum(move pack: Vec<u8>) -> Vec<u8> {
+    let n = pack.len()
+    let d = std.crypto.sha1(pack.view_of()[0..n - 20])
+    for i in 0u64..20 { pack[n - 20 + i] = d[i] }
+    pack
+}
+
+test "pack: limits on objects, inflated bytes and delta depth are refused, not allocated" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("githttp-pack")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        history(dir)?
+        let p = packed(dir, "--delta-base-offset")?
+        let small = try githttp.parse_pack(p, githttp.Limits { max_object_bytes: 1_000 })
+        assert small.err() is .Some(.TooLarge { limit: .Object, max: 1_000 })
+        let total = try githttp.parse_pack(p, githttp.Limits { max_inflated_bytes: 20_000 })
+        assert total.err() is .Some(.TooLarge { limit: .Inflated, max: 20_000 })
+        let shallow = try githttp.parse_pack(p, githttp.Limits { max_delta_depth: 0 })
+        assert shallow.err() is .Some(.TooLarge { limit: .DeltaDepth, max: 0 })
+        let deep = githttp.parse_pack(p, githttp.Limits { max_delta_depth: 50 })?
+        assert deep.len() > 20
+    }
+}
+
+test "pack: a thin pack, whose bases aren't in it, is refused" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("githttp-pack")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        history(dir)?
+        let thin = githttp.testing.sh(dir, "printf 'HEAD\\n^HEAD~1\\n' | git pack-objects --revs --thin --stdout -q --delta-base-offset")?
+        let r = try githttp.parse_pack(thin, githttp.Limits {})
+        assert r.err() is .Some(.Failed(.Protocol { reason: "a delta's base isn't in the pack (thin packs aren't supported)" }))
+    }
+}
+
+priv fn pack_refused(move p: Vec<u8>) -> bool { (try githttp.parse_pack(p, githttp.Limits {})).is_err() }
+
+test "pack: broken packs are refused" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("githttp-pack")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        history(dir)?
+        let p = packed(dir, "--delta-base-offset")?
+        let n = p.len()
+        // A changed byte, with the checksum as it was.
+        let flipped = p.clone()
+        flipped[n / 2] = flipped[n / 2] ^ 1
+        assert pack_refused(flipped.clone())
+        // The same with the checksum made right: the zlib data (or a delta) is broken.
+        assert pack_refused(rechecksum(move flipped))
+        // Cut short, with and without a matching checksum.
+        let cut = p.clone()
+        cut.truncate(n - 30)
+        assert pack_refused(cut.clone())
+        cut.truncate(n - 50)
+        for _ in 0u64..20 { cut.push(0) }
+        assert pack_refused(rechecksum(move cut))
+        // More objects declared than it has, or fewer.
+        let more = p.clone()
+        more[11] = more[11] + 1
+        assert pack_refused(rechecksum(move more))
+        let fewer = p.clone()
+        fewer[11] = fewer[11] - 1
+        assert pack_refused(rechecksum(move fewer))
+        // Not a pack, another version, too short.
+        let sig = p.clone()
+        sig[0] = 'X'
+        assert pack_refused(rechecksum(move sig))
+        let v = p.clone()
+        v[7] = 4
+        assert pack_refused(rechecksum(move v))
+        assert pack_refused([])
+        assert pack_refused(std.bytes.of_str("PACK"))
+        // An object of type 5 (reserved).
+        let five = p.clone()
+        five[12] = (five[12] & 0x8f) | 0x50
+        assert pack_refused(rechecksum(move five))
+        // And the pack itself is still fine.
+        assert !pack_refused(p)
+    }
+}
+
+/// A one-object pack whose entry header is `header` and whose data is `zlib`.
+priv fn one_entry(header: [u8], zlib: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("PACK")
+    b.push_u32_be(2)
+    b.push_u32_be(1)
+    b.push_bytes(header)
+    b.push_bytes(zlib)
+    for _ in 0u64..20 { b.push_byte(0) }
+    rechecksum(std.bytes.Bytes.into_vec(move b))
+}
+
+test "pack: a declared size is checked before anything is inflated" {
+    let data = std.compress.deflate.deflate_zlib(b"hello")
+    // A blob of size 5: fine.
+    let ok = githttp.parse_pack(one_entry([0x35], data), githttp.Limits {})?
+    assert ok.len() == 1 && ok.objects()[0].id().hex() == githttp.object_id(.Blob, b"hello").hex()
+    // A blob declaring 2^60 bytes.
+    let huge = try githttp.parse_pack(one_entry([0xb0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x08], data), githttp.Limits {})
+    assert huge.err() is .Some(.TooLarge { limit: .Object, .. })
+    // A size header too long for 64 bits.
+    assert pack_refused(one_entry([0xbf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f], data))
+    // Declaring 4 or 6 bytes for 5.
+    assert pack_refused(one_entry([0x34], data))
+    assert pack_refused(one_entry([0x36], data))
+    // A delta whose base is before the pack, or itself.
+    assert pack_refused(one_entry([0x65, 0x7f], data))
+    assert pack_refused(one_entry([0x65, 0x00], data))
+    // A REF_DELTA cut short.
+    assert pack_refused(one_entry([0x75, 1, 2, 3], []))
+    // Bytes after the last object.
+    let extra = std.bytes.Bytes.new()
+    extra.push_bytes(data)
+    extra.push_byte(0)
+    assert pack_refused(one_entry([0x35], extra.view_of()))
+}

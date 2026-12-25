@@ -1,0 +1,316 @@
+/// Git's wire protocol, version 2, over smart HTTP: the capability advertisement, `ls-refs`
+/// and `fetch`. https://git-scm.com/docs/protocol-v2 and https://git-scm.com/docs/http-protocol
+namespace githttp
+
+/// A repository's URL, such as `https://github.com/owner/repo.git`.
+@derive(std.Eq, std.Show)
+pub struct githttp.Repo {
+    priv url: str
+}
+
+/// `url` as a repository: `http` or `https`, a host, no credentials, query or fragment, no
+/// space or control character; a trailing `/` is dropped. Anything else fails `Protocol`.
+pub fn githttp.Repo.parse(url: str) -> githttp.Repo fails { githttp.Error } {
+    let lower = url.lower()
+    let start = if lower.starts_with("https://") { 8u64 } else if lower.starts_with("http://") { 7u64 } else { fail githttp.protocol("a repository URL must be http or https: ${url}") }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20 || b >= 0x7f || b == '?' || b == '#' || b == '\\' { fail githttp.protocol("not a repository URL: ${url}") }
+    }
+    let rest: view str = url[start..]
+    let slash = (try rest.find("/")).ok() ?? rest.len()
+    let authority: view str = rest[0..slash]
+    if authority.is_empty() || authority.contains("@") || authority.starts_with(":") { fail githttp.protocol("not a repository URL: ${url}") }
+    let trimmed = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
+    githttp.Repo { url: trimmed }
+}
+
+pub fn githttp.Repo.url(r: githttp.Repo) -> str { r.url.clone() }
+
+/// A repository whose server was found to speak what this client needs, and the limits on what
+/// it may send.
+@derive(std.Eq, std.Show)
+pub struct githttp.Remote {
+    priv repo: githttp.Repo
+    priv limits: githttp.Limits
+    /// Whether the server advertised `object-format`, which then is sent.
+    priv object_format: bool
+}
+
+pub fn githttp.Remote.repo(r: githttp.Remote) -> githttp.Repo { r.repo.clone() }
+
+pub fn githttp.Remote.limits(r: githttp.Remote) -> githttp.Limits { r.limits }
+
+/// Reads `repo`'s capability advertisement (`GET <repo>/info/refs?service=git-upload-pack`).
+/// A server that doesn't speak protocol version 2 with `ls-refs` and with `fetch`'s `shallow`
+/// and `filter`, or whose object format isn't SHA-1, fails `Unsupported`.
+pub fn githttp.connect(repo: githttp.Repo, limits: githttp.Limits) -> githttp.Remote needs { githttp.Transport } fails { githttp.Error } {
+    let reply = githttp.Transport.get("${repo.url}/info/refs?service=git-upload-pack", limits.max_response_bytes)?
+    check_status(repo, reply.status)?
+    if reply.content_type.trim().lower() != "application/x-git-upload-pack-advertisement" {
+        fail githttp.Error.Failed(.Unsupported { reason: "not a smart HTTP server (Content-Type ${reply.content_type})" })
+    }
+    let caps = githttp.parse_capabilities(reply.body.view_of())?
+    let version = caps.get_view(0) ?? fail githttp.protocol("an empty capability advertisement")
+    if version != "version 2" { fail githttp.Error.Failed(.Unsupported { reason: "the server doesn't speak protocol version 2" }) }
+    let ls_refs = false
+    let fetch_features: Option<Vec<str>> = .None
+    let object_format = false
+    for line in caps {
+        let (key, value) = split_cap(line)
+        if key == "ls-refs" { ls_refs = true }
+        if key == "fetch" { fetch_features = .Some(value.split(" ")) }
+        if key == "object-format" {
+            if value != "sha1" { fail githttp.Error.Failed(.Unsupported { reason: "object format ${value}" }) }
+            object_format = true
+        }
+    }
+    if !ls_refs { fail githttp.Error.Failed(.Unsupported { reason: "the server doesn't offer ls-refs" }) }
+    let features = fetch_features ?? fail githttp.Error.Failed(.Unsupported { reason: "the server doesn't offer fetch" })
+    for needed in ["shallow", "filter"] {
+        if !features.contains(needed) { fail githttp.Error.Failed(.Unsupported { reason: "the server's fetch doesn't offer ${needed}" }) }
+    }
+    githttp.Remote { repo: repo.clone(), limits, object_format }
+}
+
+/// The lines of a capability advertisement, without their `\n`; a leading `# service=` line
+/// and its flush (which some servers send for version 2 too) are skipped.
+pub fn githttp.parse_capabilities(body: [u8]) -> Vec<str> fails { githttp.Error } {
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    let first = githttp.read_pkt(body, 0)?
+    if first.pkt is .Data { start, end } && githttp.pkt_text(body, start, end)?.starts_with("# service=") {
+        let flush = githttp.read_pkt(body, first.next)?
+        if flush.pkt != .Flush { fail githttp.protocol("a service line isn't followed by a flush") }
+        at = flush.next
+    }
+    loop {
+        let p = githttp.read_pkt(body, at)?
+        at = p.next
+        match p.pkt {
+            .Data { start, end } => {
+                let line = githttp.pkt_text(body, start, end)?
+                if line.starts_with("ERR ") { fail githttp.Error.Failed(.Remote { message: line[4..line.len()].clone() }) }
+                lines.push(line)
+            },
+            .Flush => break,
+            _ => fail githttp.protocol("a capability advertisement has a delimiter"),
+        }
+    }
+    if at != body.len() { fail githttp.protocol("a capability advertisement has bytes after its flush") }
+    lines
+}
+
+priv fn split_cap(line: str) -> (str, str) {
+    let eq = (try line.find("=")).ok() ?? return (line.clone(), "")
+    (line[0..eq].clone(), line[eq + 1..line.len()].clone())
+}
+
+/// What a status means: 2xx is fine, 401, 404 and 410 that the repository isn't there (GitHub
+/// answers 401 for one that is missing or private), anything else a failure.
+priv fn check_status(repo: githttp.Repo, status: u16) fails { githttp.Error } {
+    if status >= 200 && status < 300 { return }
+    if status == 401 || status == 404 || status == 410 { fail githttp.Error.Missing(.Repository { url: repo.url.clone() }) }
+    fail githttp.Error.Failed(.Status { status })
+}
+
+/// One ref, as `ls-refs` lists it.
+@derive(std.Eq, std.Show)
+pub struct githttp.Ref {
+    /// The whole name: `HEAD`, `refs/heads/main`, `refs/tags/v1`.
+    pub name: str
+    pub id: githttp.ObjectId
+    /// For an annotated tag, what it points at once every tag in the way is peeled.
+    pub peeled: Option<githttp.ObjectId> = .None
+    /// For a symbolic ref such as `HEAD`, the ref it points at.
+    pub symref_target: Option<str> = .None
+}
+
+/// What the ref names once tags are peeled: a commit, unless a tag points at a tree or a blob.
+pub fn githttp.Ref.target(r: githttp.Ref) -> githttp.ObjectId { r.peeled.clone() ?? r.id.clone() }
+
+/// The ref named `name` exactly (a `ref-prefix` also lists longer names).
+pub fn githttp.find_ref(refs: [githttp.Ref], name: str) -> Option<githttp.Ref> {
+    for r in refs {
+        if r.name == name { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// The refs whose names start with one of `prefixes` (all of them when it's empty), with
+/// `symrefs` and `peel`. To have `HEAD`, include the prefix `HEAD`.
+pub fn githttp.ls_refs(remote: githttp.Remote, prefixes: [str]) -> Vec<githttp.Ref> needs { githttp.Transport } fails { githttp.Error } {
+    let body = command_start(remote, "ls-refs")?
+    githttp.push_pkt_line(mut body, "symrefs")?
+    githttp.push_pkt_line(mut body, "peel")?
+    for p in prefixes {
+        if p.contains("\n") || p.contains("\0") { fail githttp.protocol("a ref prefix has a line break") }
+        githttp.push_pkt_line(mut body, "ref-prefix ${p}")?
+    }
+    githttp.push_flush(mut body)
+    let reply = post(remote, move body)?
+    githttp.parse_ls_refs(reply.view_of())?
+}
+
+/// An `ls-refs` response: `<id> <name>` lines, each with optional `symref-target:` and
+/// `peeled:` attributes, then a flush.
+pub fn githttp.parse_ls_refs(body: [u8]) -> Vec<githttp.Ref> fails { githttp.Error } {
+    let refs: Vec<githttp.Ref> = []
+    let at: u64 = 0
+    loop {
+        let p = githttp.read_pkt(body, at)?
+        at = p.next
+        let .Data { start, end } = p.pkt else {
+            if p.pkt == .Flush { break }
+            fail githttp.protocol("an ls-refs response has a delimiter")
+        }
+        let line = githttp.pkt_text(body, start, end)?
+        if line.starts_with("ERR ") { fail githttp.Error.Failed(.Remote { message: line[4..line.len()].clone() }) }
+        let parts = line.split(" ")
+        if parts.len() < 2 { fail githttp.protocol("an ls-refs line has no name") }
+        let id = githttp.ObjectId.parse(parts[0].clone()) ?? fail githttp.protocol("an ls-refs line has no object id")
+        let r = githttp.Ref { name: parts[1].clone(), id }
+        for i in 2..parts.len() {
+            let a = parts[i].clone()
+            if a.starts_with("symref-target:") {
+                r.symref_target = .Some(a[14..a.len()].clone())
+            } else if a.starts_with("peeled:") {
+                r.peeled = .Some(githttp.ObjectId.parse(a[7..a.len()].clone()) ?? fail githttp.protocol("an ls-refs line has a bad peeled id"))
+            }
+        }
+        refs.push(r)
+    }
+    if at != body.len() { fail githttp.protocol("an ls-refs response has bytes after its flush") }
+    refs
+}
+
+/// A filter for `fetch`, which the server applies to what is reachable from the wants, not to
+/// the wants themselves.
+@derive(Copy, std.Eq, std.Show)
+pub enum githttp.Filter {
+    /// `blob:none`: no blobs.
+    BlobNone
+    /// `tree:<depth>`: no trees or blobs `depth` or more below a root tree; `Tree(0)` leaves
+    /// commits alone.
+    Tree(u64)
+}
+
+pub fn githttp.Filter.spec(f: githttp.Filter) -> str {
+    match f {
+        .BlobNone => "blob:none",
+        .Tree(depth) => "tree:${depth}",
+    }
+}
+
+/// What to `fetch`.
+@derive(std.Eq, std.Show)
+pub struct githttp.FetchRequest {
+    pub wants: Vec<githttp.ObjectId>
+    /// `deepen <n>`: no commits more than `n` below a wanted one.
+    pub deepen: Option<u64> = .None
+    pub filter: Option<githttp.Filter> = .None
+}
+
+/// What `fetch` received.
+pub struct githttp.Fetched {
+    pub pack: githttp.Pack
+    /// The commits the server marked `shallow`: their parents weren't sent.
+    pub shallow: Vec<githttp.ObjectId>
+}
+
+/// Fetches `request` from `remote` with `ofs-delta` and `no-progress` and without `thin-pack`,
+/// ending with `done` (no negotiation: nothing is had). Every limit of the remote applies.
+pub fn githttp.fetch(remote: githttp.Remote, request: githttp.FetchRequest) -> githttp.Fetched needs { githttp.Transport } fails { githttp.Error } {
+    if request.wants.is_empty() { fail githttp.protocol("a fetch wants nothing") }
+    let body = command_start(remote, "fetch")?
+    githttp.push_pkt_line(mut body, "no-progress")?
+    githttp.push_pkt_line(mut body, "ofs-delta")?
+    if request.deepen is .Some(n) {
+        if n == 0 { fail githttp.protocol("deepen 0 isn't a depth") }
+        githttp.push_pkt_line(mut body, "deepen ${n}")?
+    }
+    if request.filter is .Some(f) { githttp.push_pkt_line(mut body, "filter ${f.spec()}")? }
+    for w in request.wants { githttp.push_pkt_line(mut body, "want ${w.hex}")? }
+    githttp.push_pkt_line(mut body, "done")?
+    githttp.push_flush(mut body)
+    let reply = post(remote, move body)?
+    githttp.parse_fetch_response(reply.view_of(), remote.limits)?
+}
+
+/// A `fetch` response: optional sections (`acknowledgments`, `shallow-info`, `wanted-refs`),
+/// each ended by a delimiter, then `packfile`, whose pkt-lines are side-band: channel 1 is the
+/// pack, 2 progress, 3 an error. The pack is parsed with `limits`.
+pub fn githttp.parse_fetch_response(body: [u8], limits: githttp.Limits) -> githttp.Fetched fails { githttp.Error } {
+    let shallow: Vec<githttp.ObjectId> = []
+    let pack = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let p = githttp.read_pkt(body, at)?
+        at = p.next
+        let .Data { start, end } = p.pkt else { fail githttp.protocol("a fetch response has no packfile") }
+        let section = githttp.pkt_text(body, start, end)?
+        if section.starts_with("ERR ") { fail remote_error(section[4..section.len()].clone()) }
+        if section == "packfile" { break }
+        if section != "acknowledgments" && section != "shallow-info" && section != "wanted-refs" {
+            fail githttp.protocol("a fetch response has a section \"${section}\"")
+        }
+        loop {
+            let q = githttp.read_pkt(body, at)?
+            at = q.next
+            let .Data { start: s, end: e } = q.pkt else {
+                if q.pkt == .Delim { break }
+                fail githttp.protocol("a fetch response's ${section} isn't ended by a delimiter")
+            }
+            let line = githttp.pkt_text(body, s, e)?
+            if line.starts_with("ERR ") { fail remote_error(line[4..line.len()].clone()) }
+            if section == "shallow-info" && line.starts_with("shallow ") {
+                shallow.push(githttp.ObjectId.parse(line[8..line.len()].clone()) ?? fail githttp.protocol("a shallow line has no object id"))
+            }
+        }
+    }
+    loop {
+        let p = githttp.read_pkt(body, at)?
+        at = p.next
+        let .Data { start, end } = p.pkt else {
+            if p.pkt == .Flush { break }
+            fail githttp.protocol("a packfile section is ended by something other than a flush")
+        }
+        if start == end { fail githttp.protocol("a side-band line has no channel") }
+        match body[start] {
+            1 => pack.push_bytes(body[start + 1..end]),
+            2 => {},
+            3 => fail remote_error(std.text.from_utf8_lossy(body[start + 1..end]).trim()),
+            c => fail githttp.protocol("side-band channel ${c}"),
+        }
+    }
+    if at != body.len() { fail githttp.protocol("a fetch response has bytes after its flush") }
+    let parsed = githttp.parse_pack(pack.view_of(), limits)?
+    githttp.Fetched { pack: parsed, shallow }
+}
+
+/// What an error the server reports means: `not our ref <id>` is an object it won't send.
+priv fn remote_error(message: str) -> githttp.Error {
+    if message.contains("not our ref") {
+        let words = message.trim().split(" ")
+        let last = words.get_cloned(words.len() - 1) ?? ""
+        return githttp.Error.Missing(.Object { id: last })
+    }
+    githttp.Error.Failed(.Remote { message: message.clone() })
+}
+
+priv fn command_start(remote: githttp.Remote, command: str) -> std.bytes.Bytes fails { githttp.Error } {
+    let body = std.bytes.Bytes.new()
+    githttp.push_pkt_line(mut body, "command=${command}")?
+    if remote.object_format { githttp.push_pkt_line(mut body, "object-format=sha1")? }
+    githttp.push_delim(mut body)
+    body
+}
+
+priv fn post(remote: githttp.Remote, move body: std.bytes.Bytes) -> Vec<u8> needs { githttp.Transport } fails { githttp.Error } {
+    let reply = githttp.Transport.post("${remote.repo.url}/git-upload-pack", std.bytes.Bytes.into_vec(move body), remote.limits.max_response_bytes)?
+    check_status(remote.repo, reply.status)?
+    if reply.content_type.trim().lower() != "application/x-git-upload-pack-result" {
+        fail githttp.Error.Failed(.Unsupported { reason: "not a smart HTTP server (Content-Type ${reply.content_type})" })
+    }
+    reply.body
+}

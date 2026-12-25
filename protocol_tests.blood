@@ -1,0 +1,116 @@
+namespace githttp
+
+priv fn pkts(lines: [str]) -> std.bytes.Bytes fails { githttp.Error } {
+    let b = std.bytes.Bytes.new()
+    for l in lines {
+        if l == "0000" { githttp.push_flush(mut b) } else if l == "0001" { githttp.push_delim(mut b) } else { githttp.push_pkt_line(mut b, l)? }
+    }
+    b
+}
+
+test "capabilities: lines are read, with or without a service line first" {
+    let caps = githttp.parse_capabilities(pkts(["version 2", "agent=git/2", "ls-refs=unborn", "fetch=shallow filter", "0000"])?.view_of())?
+    assert caps == ["version 2", "agent=git/2", "ls-refs=unborn", "fetch=shallow filter"]
+    let with = githttp.parse_capabilities(pkts(["# service=git-upload-pack", "0000", "version 2", "0000"])?.view_of())?
+    assert with == ["version 2"]
+    assert (try githttp.parse_capabilities(pkts(["version 2"])?.view_of())).is_err()
+    assert (try githttp.parse_capabilities(pkts(["version 2", "0000", "x"])?.view_of())).is_err()
+    assert (try githttp.parse_capabilities(pkts(["ERR nope", "0000"])?.view_of())).err() is .Some(.Failed(.Remote { message: "nope" }))
+}
+
+priv const A: str = "ce013625030ba8dba906f756967f9e9ca394464a"
+priv const B: str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+test "ls-refs: ids, peeled ids and symref targets are read, and names compared whole" {
+    let refs = githttp.parse_ls_refs(pkts(["${A} HEAD symref-target:refs/heads/main", "${A} refs/heads/main", "${A} refs/heads/main2", "${B} refs/tags/v1 peeled:${A}", "0000"])?.view_of())?
+    assert refs.len() == 4
+    let head = githttp.find_ref(refs, "HEAD") ?? fail std.NotFound {}
+    assert head.symref_target == .Some("refs/heads/main")
+    let tag = githttp.find_ref(refs, "refs/tags/v1") ?? fail std.NotFound {}
+    assert tag.id.hex() == B && tag.target().hex() == A
+    assert (githttp.find_ref(refs, "refs/heads/main") ?? fail std.NotFound {}).target().hex() == A
+    assert githttp.find_ref(refs, "refs/heads/mai") is .None
+    assert githttp.parse_ls_refs(pkts(["0000"])?.view_of())?.is_empty()
+}
+
+test "ls-refs: broken responses are refused" {
+    let cases: Vec<Vec<str>> = [["x refs/heads/main", "0000"], ["${A}", "0000"], ["${A} refs/tags/v1 peeled:x", "0000"], ["${A} refs/heads/main"], ["${A} refs/heads/main", "0001"], ["0000", "0000"]]
+    for bad in cases {
+        assert (try githttp.parse_ls_refs(pkts(bad)?.view_of())).is_err()
+    }
+}
+
+/// A fetch response with `sections` first, then `pack` sent on channel 1 in pieces of `piece`
+/// bytes, with a progress line between pieces.
+priv fn response(sections: [str], pack: [u8], piece: u64) -> std.bytes.Bytes fails { githttp.Error } {
+    let b = pkts(sections)?
+    githttp.push_pkt_line(mut b, "packfile")?
+    let at: u64 = 0
+    while at < pack.len() {
+        let end = if pack.len() - at > piece { at + piece } else { pack.len() }
+        let p = std.bytes.Bytes.new()
+        p.push_byte(1)
+        p.push_bytes(pack[at..end])
+        githttp.push_pkt(mut b, p.view_of())?
+        githttp.push_pkt(mut b, b"\x02progress\n")?
+        at = end
+    }
+    githttp.push_flush(mut b)
+    b
+}
+
+priv fn tiny_pack() -> Vec<u8> { one_entry([0x35], std.compress.deflate.deflate_zlib(b"hello")) }
+
+test "fetch response: sections, side-band channels and the pack are read" {
+    let r = response(["shallow-info", "shallow ${A}", "0001"], tiny_pack(), 7)?
+    let f = githttp.parse_fetch_response(r.view_of(), githttp.Limits {})?
+    assert f.shallow.len() == 1 && f.shallow[0].hex() == A
+    assert f.pack.len() == 1
+    let plain = githttp.parse_fetch_response(response([], tiny_pack(), 1000)?.view_of(), githttp.Limits {})?
+    assert plain.shallow.is_empty() && plain.pack.len() == 1
+}
+
+test "fetch response: errors are reported, broken responses refused" {
+    let err = pkts(["ERR upload-pack: not our ref ${A}", "0000"])?
+    assert (try githttp.parse_fetch_response(err.view_of(), githttp.Limits {})).err() == .Some(githttp.Error.Missing(.Object { id: A }))
+    let band3 = pkts(["packfile"])?
+    githttp.push_pkt(mut band3, b"\x03fatal: out of memory\n")?
+    githttp.push_flush(mut band3)
+    assert (try githttp.parse_fetch_response(band3.view_of(), githttp.Limits {})).err() is .Some(.Failed(.Remote { message: "fatal: out of memory" }))
+    let band4 = pkts(["packfile"])?
+    githttp.push_pkt(mut band4, b"\x04x")?
+    githttp.push_flush(mut band4)
+    assert (try githttp.parse_fetch_response(band4.view_of(), githttp.Limits {})).is_err()
+    let no_band = pkts(["packfile", ""])?
+    githttp.push_flush(mut no_band)
+    assert (try githttp.parse_fetch_response(no_band.view_of(), githttp.Limits {})).is_err()
+    let cases: Vec<Vec<str>> = [["0000"], ["nonsense", "0001"], ["shallow-info", "shallow x", "0001"], ["shallow-info", "0000"], ["packfile-uris", "0001"]]
+    for bad in cases {
+        assert (try githttp.parse_fetch_response(pkts(bad)?.view_of(), githttp.Limits {})).is_err()
+    }
+    // Bytes after the final flush; and a pack that's too big for its limits.
+    let after = response([], tiny_pack(), 100)?
+    after.push_str("0000")
+    assert (try githttp.parse_fetch_response(after.view_of(), githttp.Limits {})).is_err()
+    let r = response([], tiny_pack(), 100)?
+    assert (try githttp.parse_fetch_response(r.view_of(), githttp.Limits { max_object_bytes: 4 })).err() is .Some(.TooLarge { limit: .Object, max: 4 })
+}
+
+test "repository URLs: http or https with a host, nothing else" {
+    assert githttp.Repo.parse("https://github.com/o/r.git")?.url() == "https://github.com/o/r.git"
+    assert githttp.Repo.parse("http://127.0.0.1:9/r/")?.url() == "http://127.0.0.1:9/r"
+    for bad in ["ftp://x/r", "https://", "https:///r", "https://u:p@github.com/r", "https://x/r?a", "https://x/r#a", "https://x/ r", "https://x/r\n", "github.com/r", "https://:80/r"] {
+        assert (try githttp.Repo.parse(bad)).is_err()
+    }
+}
+
+test "filters: their specs" {
+    assert githttp.Filter.BlobNone.spec() == "blob:none"
+    assert githttp.Filter.Tree(0).spec() == "tree:0"
+}
+
+test "errors: each says what it is" {
+    assert githttp.Error.Missing(.Repository { url: "u" }).message() == "no such public repository: u"
+    assert githttp.Error.TooLarge { limit: .Files, max: 3 }.message() == "larger than the file count limit of 3"
+    assert githttp.Error.Failed(.Status { status: 500 }).message() == "the server answered HTTP 500"
+}

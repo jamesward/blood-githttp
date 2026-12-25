@@ -1,0 +1,58 @@
+namespace githttp
+
+priv const BASE: [u8; 11] = b"hello world"
+
+/// The delta that turns `BASE` into `hello yo world`.
+priv fn yo_delta() -> Vec<u8> { [11, 14, 0x90, 5, 3, ' ', 'y', 'o', 0x91, 5, 6] }
+
+test "delta: copies and inserts build the target" {
+    let out = githttp.apply_delta(BASE, yo_delta(), 100)?
+    assert std.text.from_utf8_lossy(out.view_of()) == "hello yo world"
+}
+
+test "delta: a copy of size 0 means 0x10000" {
+    let base: Vec<u8> = Vec.filled(0x10000, 'x')
+    // Source 0x10000 and target 0x10000 as varints, then a copy with no offset or size bytes.
+    let delta: Vec<u8> = [0x80, 0x80, 0x04, 0x80, 0x80, 0x04, 0x80]
+    let out = githttp.apply_delta(base, delta, 0x10000)?
+    assert out.len() == 0x10000 && out[0xffff] == 'x'
+}
+
+priv fn refuses(base: [u8], delta: Vec<u8>, max: u64) -> bool { (try githttp.apply_delta(base, delta, max)).is_err() }
+
+test "delta: a target larger than allowed is refused before it's built" {
+    let r = try githttp.apply_delta(BASE, yo_delta(), 13)
+    assert r.err() is .Some(.TooLarge { limit: .Object, max: 13 })
+    // A declared size of 2^56 is refused without allocating it.
+    let huge: Vec<u8> = [11, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]
+    assert (try githttp.apply_delta(BASE, huge, 1_000)).err() is .Some(.TooLarge { .. })
+}
+
+test "delta: broken deltas are refused" {
+    // The base size is wrong.
+    assert refuses(BASE, [10, 14, 0x90, 5], 100)
+    // Copies past the base.
+    assert refuses(BASE, [11, 20, 0x91, 8, 10], 100)
+    assert refuses(BASE, [11, 5, 0x91, 0xff, 5], 100)
+    // An offset near 2^32 with a size that would overflow.
+    assert refuses(BASE, [11, 5, 0x9f, 0xff, 0xff, 0xff, 0xff, 5], 100)
+    // Inserts past the end of the delta.
+    assert refuses(BASE, [11, 5, 5, 'a', 'b'], 100)
+    // The reserved instruction 0.
+    assert refuses(BASE, [11, 1, 0], 100)
+    // Builds more, or less, than it declares.
+    assert refuses(BASE, [11, 3, 0x90, 5], 100)
+    assert refuses(BASE, [11, 14, 0x90, 5], 100)
+    // A copy whose size bytes are missing.
+    assert refuses(BASE, [11, 5, 0x91, 0], 100)
+    // Headers cut short, or too long.
+    assert refuses(BASE, [], 100)
+    assert refuses(BASE, [11], 100)
+    assert refuses(BASE, [0x8b], 100)
+    assert refuses(BASE, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01], 100)
+}
+
+test "delta: an empty target from an empty base" {
+    let out = githttp.apply_delta(b"", [0, 0], 0)?
+    assert out.is_empty()
+}

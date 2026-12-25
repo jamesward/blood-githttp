@@ -1,0 +1,76 @@
+/// The HTTP exchanges of the smart HTTP protocol, as a service, so that a test can answer them
+/// itself or watch what a server sends.
+namespace githttp
+
+/// What a server answered.
+@derive(std.Eq, std.Show)
+pub struct githttp.Reply {
+    pub status: u16
+    pub content_type: str = ""
+    pub body: Vec<u8> = []
+}
+
+/// Speaks HTTP for the protocol. Both operations send `Git-Protocol: version=2`; `post` sends
+/// `body` as `application/x-git-upload-pack-request`. A body longer than `max_bytes` fails
+/// `TooLarge(Response)`, read no further. A status that isn't 2xx is answered, not failed, and
+/// its body may be left unread.
+pub shareable service githttp.Transport {
+    fn get(url: str, max_bytes: u64) -> githttp.Reply fails { githttp.Error };
+    fn post(url: str, body: Vec<u8>, max_bytes: u64) -> githttp.Reply fails { githttp.Error };
+}
+
+/// How `githttp.Transport.Live` reaches servers.
+@derive(Copy, std.Eq, std.Show)
+pub struct githttp.HttpConfig {
+    /// How long one exchange may take.
+    pub timeout_ms: u64 = 60_000
+    /// How long a connection may take to open.
+    pub connect_ms: u64 = 10_000
+    /// Speak `http://` too: for tests on loopback.
+    pub allow_http: bool = false
+    /// Reach loopback, private and other non-global addresses: for tests on loopback.
+    pub allow_private: bool = false
+}
+
+/// The `User-Agent` sent.
+pub const USER_AGENT: str = "githttp/0.1"
+
+/// Blood's HTTP client, with its TLS 1.3 (`http.tls.Live`) for HTTPS. Redirects aren't
+/// followed: a 3xx is answered.
+pub layer githttp.Transport.Live(config: githttp.HttpConfig): githttp.Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    fn get(url: str, max_bytes: u64) -> githttp.Reply fails { githttp.Error } {
+        let req = header(http.ClientRequest.get(url), "Accept", "*/*")?
+        provide { http.tls.Live, http.DnsLookup } { exchange(config, move req, max_bytes)? }
+    }
+
+    fn post(url: str, body: Vec<u8>, max_bytes: u64) -> githttp.Reply fails { githttp.Error } {
+        let req = header(http.ClientRequest.post(url).with_bytes_body(body.clone()), "Content-Type", "application/x-git-upload-pack-request")?
+        let req2 = header(move req, "Accept", "application/x-git-upload-pack-result")?
+        provide { http.tls.Live, http.DnsLookup } { exchange(config, move req2, max_bytes)? }
+    }
+}
+
+priv fn header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { githttp.Error } {
+    req.with_header(name, value) catch { _ => fail githttp.protocol("a request header is invalid") }
+}
+
+priv fn exchange(config: githttp.HttpConfig, move req: http.ClientRequest, max_bytes: u64) -> githttp.Reply needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { githttp.Error } {
+    let r1 = header(move req, "Git-Protocol", "version=2")?
+    let r2 = header(move r1, "User-Agent", USER_AGENT)?
+    let timed = r2.with_timeout(http.ClientTimeout { connect_ms: config.connect_ms, headers_ms: config.timeout_ms, total_ms: config.timeout_ms, idle_ms: config.timeout_ms })
+    let stream_config = http.StreamConfig { allow_http: config.allow_http, allow_private_ips: config.allow_private, max_body_bytes: .Some(max_bytes) }
+    let s = http.HttpStream.open(timed, stream_config) catch { e => fail failure_of(e, max_bytes) }
+    defer http.HttpStream.close(move s)
+    let status = s.status()
+    let content_type = s.header("content-type") ?? ""
+    if status < 200 || status >= 300 { return githttp.Reply { status, content_type } }
+    let body = s.read_all_bytes() catch { e => fail failure_of(e, max_bytes) }
+    githttp.Reply { status, content_type, body }
+}
+
+priv fn failure_of(e: http.ClientError, max_bytes: u64) -> githttp.Error {
+    match e {
+        .Response { kind, .. } if kind is .BodyTooLarge { .. } => githttp.Error.TooLarge { limit: .Response, max: max_bytes },
+        other => githttp.Error.Failed(.Network { reason: other.describe() }),
+    }
+}

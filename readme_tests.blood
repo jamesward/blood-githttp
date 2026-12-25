@@ -1,0 +1,33 @@
+namespace githttp
+
+// The README's example, as written there.
+priv fn read_skills(url: str) -> Vec<githttp.File> needs { githttp.Transport } fails { githttp.Error } {
+    let remote = githttp.connect(githttp.Repo.parse(url)?, githttp.Limits {})?
+    let refs = githttp.ls_refs(remote, ["HEAD"])?
+    let head = githttp.find_ref(refs, "HEAD") ?? fail githttp.Error.Missing(.Ref { name: "HEAD" })
+    githttp.read_subtree(remote, head.target(), githttp.Path.parse("skills")?)?
+}
+
+test "readme: the example reads skills/ from a stand-in server" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("githttp-readme")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        githttp.testing.init("${root}/r")?
+        githttp.testing.write("${root}/r", "skills/a/SKILL.md", b"A\n")?
+        let _ = githttp.testing.sh("${root}/r", "git add -A && git commit -q -m one")?
+        let (l, port) = githttp.testing.listen()?
+        defer std.sys.Net.close_quiet(move l)
+        let files = provide { githttp.testing.UploadPack(root, githttp.testing.Options {}) } {
+            scope {
+                let server = fork { try githttp.testing.serve(l) }
+                defer std.tasks.Task.cancel(move server)
+                provide { githttp.Transport.Live(githttp.HttpConfig { allow_http: true, allow_private: true }) } {
+                    try read_skills("http://127.0.0.1:${port}/r")
+                }
+            }
+        }
+        let got = files?
+        assert got.len() == 1 && got[0].path == "a/SKILL.md" && !got[0].executable
+    }
+}

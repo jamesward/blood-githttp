@@ -1,0 +1,59 @@
+namespace githttp
+
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+test "pkt-line: data, flush, delimiter and response end are read in turn" {
+    let b = bytes("0009hello0000000100020004")
+    let a = githttp.read_pkt(b, 0)?
+    assert a.pkt == .Data { start: 4, end: 9 } && a.next == 9
+    assert githttp.pkt_text(b, 4, 9)? == "hello"
+    let f = githttp.read_pkt(b, a.next)?
+    assert f.pkt == .Flush
+    let d = githttp.read_pkt(b, f.next)?
+    assert d.pkt == .Delim
+    let e = githttp.read_pkt(b, d.next)?
+    assert e.pkt == .ResponseEnd
+    let empty = githttp.read_pkt(b, e.next)?
+    assert empty.pkt == .Data { start: 25, end: 25 } && empty.next == b.len()
+}
+
+test "pkt-line: a trailing newline isn't part of the text, and upper-case hex is read" {
+    let b = bytes("000Aabcde\n")
+    let p = githttp.read_pkt(b, 0)?
+    let .Data { start, end } = p.pkt else { fail std.NotFound {} }
+    assert githttp.pkt_text(b, start, end)? == "abcde"
+}
+
+priv fn refused(b: str) -> bool { (try githttp.read_pkt(bytes(b), 0)).is_err() }
+
+test "pkt-line: bad lengths and short lines are refused" {
+    assert refused("")
+    assert refused("00")
+    assert refused("000")
+    assert refused("0003")
+    assert refused("00g1")
+    assert refused("000ahi")
+    assert refused("fff0abc")
+    // Past at: nothing to read.
+    assert (try githttp.read_pkt(bytes("0000"), 9)).is_err()
+}
+
+test "pkt-line: a line that isn't UTF-8 is refused as text" {
+    let b: Vec<u8> = [0x30, 0x30, 0x30, 0x36, 0xff, 0xfe]
+    assert (try githttp.pkt_text(b, 4, 6)).is_err()
+}
+
+test "pkt-line: lines are written with their lengths, and an over-long one is refused" {
+    let out = std.bytes.Bytes.new()
+    githttp.push_pkt_line(mut out, "command=fetch")?
+    githttp.push_delim(mut out)
+    githttp.push_pkt(mut out, b"")?
+    githttp.push_flush(mut out)
+    assert out.to_str()? == "0012command=fetch\n000100040000"
+    let big: Vec<u8> = Vec.filled(65_517, 'a')
+    let o2 = std.bytes.Bytes.new()
+    assert (try githttp.push_pkt(mut o2, big)).is_err()
+    let ok: Vec<u8> = Vec.filled(65_516, 'a')
+    githttp.push_pkt(mut o2, ok)?
+    assert githttp.read_pkt(o2.view_of(), 0)?.next == 65_520
+}

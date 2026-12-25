@@ -1,0 +1,77 @@
+/// pkt-line, the framing of git's wire protocol: four hex digits giving the length of the line
+/// (themselves included), then its bytes. `0000` is a flush, `0001` a delimiter and `0002` a
+/// response end, with no bytes. https://git-scm.com/docs/protocol-common#_pkt_line_format
+namespace githttp
+
+/// The longest pkt-line, its four length digits included.
+pub const MAX_PKT_LEN: u64 = 65_520
+
+/// One pkt-line. A `Data` line's bytes are `bytes[start..end]` of what it was read from.
+@derive(Copy, std.Eq, std.Show)
+pub enum githttp.Pkt {
+    Data { start: u64, end: u64 }
+    Flush
+    Delim
+    ResponseEnd
+}
+
+/// A pkt-line and where the next one starts.
+@derive(Copy, std.Eq, std.Show)
+pub struct githttp.PktAt {
+    pub pkt: githttp.Pkt
+    pub next: u64
+}
+
+/// The pkt-line at `at` in `bytes`.
+pub fn githttp.read_pkt(bytes: [u8], at: u64) -> githttp.PktAt fails { githttp.Error } {
+    if at > bytes.len() || bytes.len() - at < 4 { fail githttp.protocol("a pkt-line is cut short") }
+    let len: u64 = 0
+    for i in at..at + 4 {
+        let c = bytes[i]
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else {
+            fail githttp.protocol("a pkt-line length isn't hex")
+        }
+        len = len * 16 + d.to_u64()
+    }
+    let next = at + 4
+    match len {
+        0 => githttp.PktAt { pkt: .Flush, next },
+        1 => githttp.PktAt { pkt: .Delim, next },
+        2 => githttp.PktAt { pkt: .ResponseEnd, next },
+        3 => fail githttp.protocol("a pkt-line has length 3"),
+        _ => {
+            if len > MAX_PKT_LEN { fail githttp.protocol("a pkt-line is longer than ${MAX_PKT_LEN}") }
+            let end = at + len
+            if end > bytes.len() { fail githttp.protocol("a pkt-line is cut short") }
+            githttp.PktAt { pkt: .Data { start: next, end }, next: end }
+        },
+    }
+}
+
+/// `bytes[start..end]` without one trailing `\n`, as text.
+pub fn githttp.pkt_text(bytes: [u8], start: u64, end: u64) -> str fails { githttp.Error } {
+    let stop = if end > start && bytes[end - 1] == '\n' { end - 1 } else { end }
+    std.text.from_utf8_slice(bytes[start..stop]) catch { std.Malformed { .. } => fail githttp.protocol("a pkt-line isn't UTF-8") }
+}
+
+/// Appends `payload` to `out` as one pkt-line.
+pub fn githttp.push_pkt(mut out: std.bytes.Bytes, payload: [u8]) fails { githttp.Error } {
+    let len = payload.len() + 4
+    if len > MAX_PKT_LEN { fail githttp.protocol("a pkt-line would be longer than ${MAX_PKT_LEN}") }
+    for shift in [12u64, 8, 4, 0] { out.push_byte(HEX[(len >> shift) & 15]) }
+    out.push_bytes(payload)
+}
+
+/// Appends `line` and a `\n` to `out` as one pkt-line.
+pub fn githttp.push_pkt_line(mut out: std.bytes.Bytes, line: str) fails { githttp.Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(line)
+    b.push_byte('\n')
+    githttp.push_pkt(mut out, b.view_of())?
+}
+
+/// Appends a flush (`0000`) to `out`.
+pub fn githttp.push_flush(mut out: std.bytes.Bytes) { out.push_str("0000") }
+
+/// Appends a delimiter (`0001`) to `out`.
+pub fn githttp.push_delim(mut out: std.bytes.Bytes) { out.push_str("0001") }

@@ -1,0 +1,32 @@
+namespace githttp
+
+/// Off by default: reads GitHub itself only when `GITHTTP_GITHUB=1`.
+priv fn github_on() -> bool needs { std.sys.Env } { std.sys.Env.var("GITHTTP_GITHUB") == .Some("1") }
+
+test "github: protocol v2 with tree:0 and blob:none, and one directory read alone (GITHTTP_GITHUB=1)" {
+    provide { std.sys.Host } {
+        if !github_on() { return }
+        let r = provide { githttp.Transport.Live(githttp.HttpConfig {}) } {
+            try {
+                let remote = githttp.connect(githttp.Repo.parse("https://github.com/anomalyco/blood.git")?, githttp.Limits {})?
+                let refs = githttp.ls_refs(remote, ["HEAD"])?
+                let head = githttp.find_ref(refs, "HEAD") ?? fail githttp.Error.Missing(.Ref { name: "HEAD" })
+                let commit = githttp.fetch(remote, githttp.FetchRequest { wants: [head.id.clone()], deepen: .Some(1), filter: .Some(.Tree(0)) })?
+                let c = commit.pack.find(head.id) ?? fail githttp.protocol("no commit")
+                let tree = githttp.parse_commit(c)?.tree
+                // The wanted root tree arrives though `tree:0` leaves trees out, and nothing else.
+                let root = githttp.fetch(remote, githttp.FetchRequest { wants: [tree.clone()], filter: .Some(.Tree(0)) })?
+                let files = githttp.read_subtree(remote, head.id, githttp.Path.parse("skills/blood/references")?)?
+                let missing = try githttp.connect(githttp.Repo.parse("https://github.com/anomalyco/no-such-repository-here.git")?, githttp.Limits {})
+                (head.symref_target.clone(), commit.pack.len(), commit.shallow.len(), root.pack.len(), root.pack.contains(tree), files, missing)
+            }
+        }
+        let (target, commit_objects, shallow, root_objects, has_root, files, missing) = r?
+        assert target is .Some(_)
+        assert commit_objects == 1 && shallow == 1
+        assert root_objects == 1 && has_root
+        assert files.len() >= 2
+        for f in files { assert f.path.ends_with(".md") && !f.data.is_empty() }
+        assert missing.err() is .Some(.Missing(.Repository { .. }))
+    }
+}

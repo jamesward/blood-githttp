@@ -1,0 +1,431 @@
+namespace githttp
+
+/// Every object id a server sent, and how many requests were made, kept by `Watching`.
+priv struct Watched {
+    ids: Vec<str>
+    gets: u64
+    posts: u64
+}
+
+/// Passes requests on, keeping what came back.
+priv layer Watching(move seen: std.sync.Shared<std.sync.Mutex<Watched>>): githttp.Transport needs { githttp.Transport } {
+    fn get(url: str, max_bytes: u64) -> githttp.Reply fails { githttp.Error } {
+        std.sync.Shared.with_mutex(seen) { mut w => w.gets += 1 }
+        githttp.Transport.get(url, max_bytes)?
+    }
+
+    fn post(url: str, body: Vec<u8>, max_bytes: u64) -> githttp.Reply fails { githttp.Error } {
+        let reply = githttp.Transport.post(url, body, max_bytes)?
+        let ids: Vec<str> = []
+        let fetched = try githttp.parse_fetch_response(reply.body.view_of(), githttp.Limits {})
+        if fetched is .Ok(f) {
+            for o in f.pack.objects() { ids.push(o.id().hex()) }
+        }
+        std.sync.Shared.with_mutex(seen) { mut w =>
+            w.posts += 1
+            for i in ids { w.ids.push(i.clone()) }
+        }
+        reply
+    }
+}
+
+priv fn watched() -> std.sync.Shared<std.sync.Mutex<Watched>> { std.sync.Shared.new_mutex(Watched { ids: [], gets: 0, posts: 0 }) }
+
+priv fn snapshot(seen: std.sync.Shared<std.sync.Mutex<Watched>>) -> (Vec<str>, u64, u64) {
+    std.sync.Shared.with_mutex(seen) { mut w => (w.ids.clone(), w.gets, w.posts) }
+}
+
+/// A repository `<root>/r`: `skills/` with files, an executable, a symlink, a submodule, a
+/// nested directory and two files with one blob; outside it, a large blob, a deep tree and a
+/// README; an annotated tag and a second branch.
+priv fn sample(root: str) needs { std.sys.Process, std.sys.Fs } fails { githttp.testing.ScriptFailed } {
+    let dir = "${root}/r"
+    githttp.testing.init(dir)?
+    githttp.testing.write(dir, "skills/a/SKILL.md", b"---\nname: a\n---\nA\n")?
+    githttp.testing.write(dir, "skills/a/run.sh", b"#!/bin/sh\necho hi\n")?
+    githttp.testing.write(dir, "skills/b/nested/deep.txt", b"deep\n")?
+    githttp.testing.write(dir, "skills/same1.txt", b"same\n")?
+    githttp.testing.write(dir, "skills/same2.txt", b"same\n")?
+    githttp.testing.write(dir, "deep/1/2/3/4/x.txt", b"outside\n")?
+    githttp.testing.write(dir, "README.md", b"readme\n")?
+    let _ = githttp.testing.sh(dir, "chmod +x skills/a/run.sh && ln -s ../../README.md skills/a/link && head -c 300000 /dev/urandom > big.bin && git add -A && git update-index --add --cacheinfo 160000,ce013625030ba8dba906f756967f9e9ca394464a,skills/sub && git commit -q -m one && git tag -a v1 -m 'tag one' && git branch feature && echo two > skills/a/two.txt && git add -A && git commit -q -m two")?
+}
+
+priv fn rev(root: str, what: str) -> githttp.ObjectId needs { std.sys.Process } fails { githttp.testing.ScriptFailed, std.NotFound } {
+    let out = githttp.testing.sh("${root}/r", "git rev-parse '${what}'")?
+    githttp.ObjectId.parse(std.text.from_utf8_lossy(out.view_of()).trim()) ?? fail std.NotFound {}
+}
+
+priv fn local() -> githttp.HttpConfig { githttp.HttpConfig { allow_http: true, allow_private: true } }
+
+priv fn file_text(files: [githttp.File], path: str) -> Option<str> {
+    for f in files {
+        if f.path == path { return .Some(std.text.from_utf8_lossy(f.data.view_of())) }
+    }
+    .None
+}
+
+test "remote: refs, then the skills/ directory alone, against git upload-pack over HTTP" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("githttp-remote")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        sample(root)?
+        let head = rev(root, "HEAD")?
+        let (l, port) = githttp.testing.listen()?
+        defer std.sys.Net.close_quiet(move l)
+        let seen = watched()
+        defer std.sync.Shared.release_mutex(move seen)
+        let result = provide { githttp.testing.UploadPack(root, githttp.testing.Options {}) } {
+            scope {
+                let server = fork { try githttp.testing.serve(l) }
+                defer std.tasks.Task.cancel(move server)
+                provide { githttp.Transport.Live(local()), Watching(seen.share()) } {
+                    try {
+                        let remote = githttp.connect(githttp.Repo.parse("http://127.0.0.1:${port}/r")?, githttp.Limits {})?
+                        let refs = githttp.ls_refs(remote, ["HEAD", "refs/heads/main", "refs/tags/v1"])?
+                        let (_, gets_before, posts_before) = snapshot(seen)
+                        let files = githttp.read_subtree(remote, head, githttp.Path.parse("skills")?)?
+                        (refs, files, gets_before, posts_before)
+                    }
+                }
+            }
+        }
+        let (refs, files, gets_before, posts_before) = result?
+        // Refs: HEAD and its target, the branch, the tag peeled to its commit; no longer names.
+        let h = githttp.find_ref(refs, "HEAD") ?? fail std.NotFound {}
+        assert h.symref_target == .Some("refs/heads/main") && h.id == head
+        assert (githttp.find_ref(refs, "refs/heads/main") ?? fail std.NotFound {}).id == head
+        let tag = githttp.find_ref(refs, "refs/tags/v1") ?? fail std.NotFound {}
+        assert tag.id == rev(root, "v1")? && tag.target() == rev(root, "v1^{commit}")? && tag.target() != head
+        assert githttp.find_ref(refs, "refs/heads/feature") is .None
+        // The files: regular and executable, no symlink or submodule.
+        let paths: Vec<str> = []
+        for f in files { paths.push(f.path.clone()) }
+        paths.sort()
+        assert paths == ["a/SKILL.md", "a/run.sh", "a/two.txt", "b/nested/deep.txt", "same1.txt", "same2.txt"]
+        assert file_text(files, "a/SKILL.md") == .Some("---\nname: a\n---\nA\n")
+        assert file_text(files, "same2.txt") == .Some("same\n")
+        for f in files { assert f.executable == (f.path == "a/run.sh") }
+        // Round trips: one GET and two POSTs to connect and list, then the commit, the root
+        // tree, the subtree's trees and one batch of blobs.
+        let (ids, gets, posts) = snapshot(seen)
+        assert gets_before == 1 && posts_before == 1
+        assert gets == 1 && posts == 5
+        // Nothing outside skills/ arrived but the commit and the root tree.
+        let allowed = githttp.testing.sh("${root}/r", "{ git rev-parse HEAD HEAD^{tree} HEAD:skills; git ls-tree -r -t HEAD skills | awk '$$2 != \"commit\" {print $$3}'; } | sort -u")?
+        let allowed_ids = std.text.from_utf8_lossy(allowed.view_of()).trim().lines()
+        for id in ids { assert allowed_ids.contains(id) }
+        assert !ids.contains(rev(root, "HEAD:big.bin")?.hex())
+        assert !ids.contains(rev(root, "HEAD:deep")?.hex())
+        assert !ids.contains(rev(root, "HEAD:README.md")?.hex())
+        assert !ids.contains(rev(root, "HEAD~1")?.hex())
+    }
+}
+
+priv fn remote_at(port: u16, name: str, limits: githttp.Limits) -> githttp.Remote needs { githttp.Transport } fails { githttp.Error } {
+    githttp.connect(githttp.Repo.parse("http://127.0.0.1:${port}/${name}")?, limits)?
+}
+
+test "remote: a server sends what is wanted even when a filter would leave it out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("githttp-remote")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        sample(root)?
+        let tree = rev(root, "HEAD^{tree}")?
+        let blob = rev(root, "HEAD:big.bin")?
+        let skills = rev(root, "HEAD:skills")?
+        let head = rev(root, "HEAD")?
+        let r = {
+            let (l, port) = githttp.testing.listen()?
+            defer std.sys.Net.close_quiet(move l)
+            provide { githttp.testing.UploadPack(root, githttp.testing.Options {}) } {
+                scope {
+                    let server = fork { try githttp.testing.serve(l) }
+                    defer std.tasks.Task.cancel(move server)
+                    provide { githttp.Transport.Live(local()), Watching(watched()) } {
+                        try {
+                            let remote = remote_at(port, "r", githttp.Limits {})?
+                            let a = githttp.fetch(remote, githttp.FetchRequest { wants: [tree.clone()], filter: .Some(.Tree(0)) })?
+                            let b = githttp.fetch(remote, githttp.FetchRequest { wants: [blob.clone()], filter: .Some(.BlobNone) })?
+                            let c = githttp.fetch(remote, githttp.FetchRequest { wants: [skills.clone()], filter: .Some(.BlobNone) })?
+                            let d = githttp.fetch(remote, githttp.FetchRequest { wants: [head.clone()], deepen: .Some(1), filter: .Some(.Tree(0)) })?
+                            (a.pack.len(), a.pack.contains(tree), b.pack.len(), b.pack.contains(blob), c.pack.len(), d.pack.len(), d.shallow.len())
+                        }
+                    }
+                }
+            }
+        }
+        let (a_len, a_has, b_len, b_has, c_len, d_len, d_shallow) = r?
+        assert a_len == 1 && a_has
+        assert b_len == 1 && b_has
+        // skills/, a/, b/ and b/nested/.
+        assert c_len == 4
+        assert d_len == 1 && d_shallow == 1
+    }
+}
+
+test "remote: what isn't there is told apart from what failed" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("githttp-remote")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        sample(root)?
+        let head = rev(root, "HEAD")?
+        let readme = rev(root, "HEAD:README.md")?
+        let rs = {
+            let (l, port) = githttp.testing.listen()?
+            defer std.sys.Net.close_quiet(move l)
+            provide { githttp.testing.UploadPack(root, githttp.testing.Options {}) } {
+                scope {
+                    let server = fork { try githttp.testing.serve(l) }
+                    defer std.tasks.Task.cancel(move server)
+                    provide { githttp.Transport.Live(local()), Watching(watched()) } {
+                        let repo = try remote_at(port, "nope", githttp.Limits {})
+                        let remote = remote_at(port, "r", githttp.Limits {})?
+                        let no_refs = try githttp.ls_refs(remote, ["refs/heads/nope"])
+                        let path = try githttp.read_subtree(remote, head, githttp.Path.parse("nope")?)
+                        let file = try githttp.read_subtree(remote, head, githttp.Path.parse("README.md")?)
+                        let nested = try githttp.read_subtree(remote, head, githttp.Path.parse("skills/b/nested")?)
+                        let object = try githttp.read_subtree(remote, githttp.ObjectId.parse("0123456789012345678901234567890123456789") ?? head, githttp.Path.root())
+                        let not_commit = try githttp.read_subtree(remote, readme, githttp.Path.root())
+                        (repo.err() == .Some(githttp.Error.Missing(.Repository { url: "http://127.0.0.1:${port}/nope" })), no_refs, path, file, nested, object, not_commit)
+                    }
+                }
+            }
+        }
+        let (repo_missing, no_refs, path, file, nested, object, not_commit) = rs
+        assert repo_missing
+        assert no_refs.ok() == .Some([])
+        assert path.err() == .Some(githttp.Error.Missing(.Path { path: "nope" }))
+        assert file.err() == .Some(githttp.Error.Missing(.Path { path: "README.md" }))
+        let deep = nested.ok() ?? fail std.NotFound {}
+        assert deep.len() == 1 && deep[0].path == "deep.txt"
+        assert object.err() is .Some(.Missing(.Object { .. }))
+        assert not_commit.err() is .Some(.Failed(.Protocol { .. }))
+    }
+}
+
+test "remote: a server without protocol version 2, or without filter, is refused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("githttp-remote")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        sample(root)?
+        let v0 = {
+            let (l, port) = githttp.testing.listen()?
+            defer std.sys.Net.close_quiet(move l)
+            provide { githttp.testing.UploadPack(root, githttp.testing.Options { v2: false }) } {
+                scope {
+                    let server = fork { try githttp.testing.serve(l) }
+                    defer std.tasks.Task.cancel(move server)
+                    provide { githttp.Transport.Live(local()), Watching(watched()) } {
+                        try remote_at(port, "r", githttp.Limits {})
+                    }
+                }
+            }
+        }
+        assert v0.err() is .Some(.Failed(.Unsupported { .. }))
+        let unfiltered = {
+            let (l, port) = githttp.testing.listen()?
+            defer std.sys.Net.close_quiet(move l)
+            provide { githttp.testing.UploadPack(root, githttp.testing.Options { filter: false }) } {
+                scope {
+                    let server = fork { try githttp.testing.serve(l) }
+                    defer std.tasks.Task.cancel(move server)
+                    provide { githttp.Transport.Live(local()), Watching(watched()) } {
+                        try remote_at(port, "r", githttp.Limits {})
+                    }
+                }
+            }
+        }
+        assert unfiltered.err() == .Some(githttp.Error.Failed(.Unsupported { reason: "the server's fetch doesn't offer filter" }))
+    }
+}
+
+test "remote: limits on files and trees stop a read before any blob is fetched, and on bytes as blobs arrive" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("githttp-remote")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        sample(root)?
+        let head = rev(root, "HEAD")?
+        let skills = githttp.Path.parse("skills")?
+        let big = rev(root, "HEAD:big.bin")?
+        let seen = watched()
+        defer std.sync.Shared.release_mutex(move seen)
+        let files = {
+            let (l, port) = githttp.testing.listen()?
+            defer std.sys.Net.close_quiet(move l)
+            provide { githttp.testing.UploadPack(root, githttp.testing.Options {}) } {
+                scope {
+                    let server = fork { try githttp.testing.serve(l) }
+                    defer std.tasks.Task.cancel(move server)
+                    provide { githttp.Transport.Live(local()), Watching(seen.share()) } {
+                        try {
+                            let remote = remote_at(port, "r", githttp.Limits { max_files: 5 })?
+                            githttp.read_subtree(remote, head, skills)?
+                        }
+                    }
+                }
+            }
+        }
+        assert files.err() == .Some(githttp.Error.TooLarge { limit: .Files, max: 5 })
+        // Connect, commit, root tree, subtree: no blobs.
+        let (_, _, posts) = snapshot(seen)
+        assert posts == 3
+        let trees = {
+            let (l, port) = githttp.testing.listen()?
+            defer std.sys.Net.close_quiet(move l)
+            provide { githttp.testing.UploadPack(root, githttp.testing.Options {}) } {
+                scope {
+                    let server = fork { try githttp.testing.serve(l) }
+                    defer std.tasks.Task.cancel(move server)
+                    provide { githttp.Transport.Live(local()), Watching(watched()) } {
+                        try {
+                            let remote = remote_at(port, "r", githttp.Limits { max_trees: 3 })?
+                            githttp.read_subtree(remote, head, skills)?
+                        }
+                    }
+                }
+            }
+        }
+        assert trees.err() == .Some(githttp.Error.TooLarge { limit: .Trees, max: 3 })
+        let bytes = {
+            let (l, port) = githttp.testing.listen()?
+            defer std.sys.Net.close_quiet(move l)
+            provide { githttp.testing.UploadPack(root, githttp.testing.Options {}) } {
+                scope {
+                    let server = fork { try githttp.testing.serve(l) }
+                    defer std.tasks.Task.cancel(move server)
+                    provide { githttp.Transport.Live(local()), Watching(watched()) } {
+                        try {
+                            let remote = remote_at(port, "r", githttp.Limits { max_total_bytes: 20, blob_batch: 1 })?
+                            githttp.read_subtree(remote, head, skills)?
+                        }
+                    }
+                }
+            }
+        }
+        assert bytes.err() == .Some(githttp.Error.TooLarge { limit: .Bytes, max: 20 })
+        let response = {
+            let (l, port) = githttp.testing.listen()?
+            defer std.sys.Net.close_quiet(move l)
+            provide { githttp.testing.UploadPack(root, githttp.testing.Options {}) } {
+                scope {
+                    let server = fork { try githttp.testing.serve(l) }
+                    defer std.tasks.Task.cancel(move server)
+                    provide { githttp.Transport.Live(local()), Watching(watched()) } {
+                        try {
+                            let remote = remote_at(port, "r", githttp.Limits { max_response_bytes: 1_000 })?
+                            githttp.fetch(remote, githttp.FetchRequest { wants: [big.clone()] })?.pack.len()
+                        }
+                    }
+                }
+            }
+        }
+        assert response.err() == .Some(githttp.Error.TooLarge { limit: .Response, max: 1_000 })
+        // Batches of one blob: every file still arrives.
+        let seen2 = watched()
+        defer std.sync.Shared.release_mutex(move seen2)
+        let small = {
+            let (l, port) = githttp.testing.listen()?
+            defer std.sys.Net.close_quiet(move l)
+            provide { githttp.testing.UploadPack(root, githttp.testing.Options {}) } {
+                scope {
+                    let server = fork { try githttp.testing.serve(l) }
+                    defer std.tasks.Task.cancel(move server)
+                    provide { githttp.Transport.Live(local()), Watching(seen2.share()) } {
+                        try {
+                            let remote = remote_at(port, "r", githttp.Limits { blob_batch: 1 })?
+                            githttp.read_subtree(remote, head, skills)?.len()
+                        }
+                    }
+                }
+            }
+        }
+        assert small.ok() == .Some(6)
+        // Connect, commit, root tree, subtree, then five distinct blobs.
+        let (_, _, posts2) = snapshot(seen2)
+        assert posts2 == 8
+    }
+}
+
+/// A tree's bytes from `(mode, name, id)` entries, written as they are.
+priv fn raw_tree(entries: [(str, str, githttp.ObjectId)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for (mode, name, id) in entries {
+        out.push_str(mode)
+        out.push_byte(' ')
+        out.push_str(name)
+        out.push_byte(0)
+        let hex = id.hex()
+        for i in 0u64..20 { out.push_byte(hex_byte(hex.byte(i * 2)) * 16 + hex_byte(hex.byte(i * 2 + 1))) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Writes `data` as an object of `kind` in `dir`'s repository without git's checks.
+priv fn literally(dir: str, kind: str, data: [u8]) -> githttp.ObjectId needs { std.sys.Process, std.sys.Fs } fails { githttp.testing.ScriptFailed, std.NotFound } {
+    githttp.testing.write(dir, ".obj", data)?
+    let out = githttp.testing.sh(dir, "git hash-object -t ${kind} --literally -w .obj && rm .obj")?
+    githttp.ObjectId.parse(std.text.from_utf8_lossy(out.view_of()).trim()) ?? fail std.NotFound {}
+}
+
+test "remote: a hostile tree with names that lead out of the directory is refused, never written as a path" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("githttp-remote")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let dir = "${root}/h"
+        githttp.testing.init(dir)?
+        let blob = literally(dir, "blob", b"pwned\n")?
+        let ok = literally(dir, "blob", b"fine\n")?
+        // skills/../../../tmp/x as trees: tmp holds x, and each `..` holds the next.
+        let tmp = literally(dir, "tree", raw_tree([("100644", "x", blob.clone())]))?
+        let up3 = literally(dir, "tree", raw_tree([("40000", "tmp", tmp.clone())]))?
+        let up2 = literally(dir, "tree", raw_tree([("40000", "..", up3.clone())]))?
+        let up1 = literally(dir, "tree", raw_tree([("40000", "..", up2.clone())]))?
+        let cases: Vec<(str, githttp.ObjectId)> = [
+            ("dotdot", literally(dir, "tree", raw_tree([("40000", "..", up1.clone()), ("100644", "ok.txt", ok.clone())]))?),
+            ("dot", literally(dir, "tree", raw_tree([("40000", ".", tmp.clone())]))?),
+            ("slash", literally(dir, "tree", raw_tree([("100644", "../../x", blob.clone())]))?),
+            ("empty", literally(dir, "tree", raw_tree([("100644", "", blob.clone())]))?),
+            ("absolute", literally(dir, "tree", raw_tree([("100644", "/etc/x", blob.clone())]))?),
+        ]
+        let commits: Vec<(str, githttp.ObjectId)> = []
+        for (name, skills) in cases {
+            let top = literally(dir, "tree", raw_tree([("40000", "skills", skills.clone())]))?
+            let out = githttp.testing.sh(dir, "git commit-tree ${top.hex()} -m ${name}")?
+            commits.push((name.clone(), githttp.ObjectId.parse(std.text.from_utf8_lossy(out.view_of()).trim()) ?? fail std.NotFound {}))
+            let _ = githttp.testing.sh(dir, "git update-ref refs/heads/${name} ${commits[commits.len() - 1].1.hex()}")?
+        }
+        let rs = {
+            let (l, port) = githttp.testing.listen()?
+            defer std.sys.Net.close_quiet(move l)
+            provide { githttp.testing.UploadPack(root, githttp.testing.Options {}) } {
+                scope {
+                    let server = fork { try githttp.testing.serve(l) }
+                    defer std.tasks.Task.cancel(move server)
+                    provide { githttp.Transport.Live(local()), Watching(watched()) } {
+                        let remote = remote_at(port, "h", githttp.Limits {})?
+                        let out: Vec<(str, Result<Vec<githttp.File>, githttp.Error>)> = []
+                        for (name, c) in commits { out.push((name.clone(), try githttp.read_subtree(remote, c, githttp.Path.parse("skills")?))) }
+                        (out, try githttp.read_subtree(remote, commits[0].1, githttp.Path.root()))
+                    }
+                }
+            }
+        }
+        let (results, walk) = rs
+        assert results.len() == 5
+        for (name, r) in results {
+            // git itself can't pack a tree with an empty name: the server fails.
+            if name == "empty" { assert r is .Err(.Failed(_)) } else { assert r is .Err(.Failed(.Protocol { .. })) }
+        }
+        // From the root, the hostile `skills/` is reached too, and refused.
+        assert walk.err() is .Some(.Failed(.Protocol { .. }))
+        // A Path can't be made with `..`: the walk can't even be asked for.
+        assert (try githttp.Path.parse("skills/../../../tmp")).err() is .Some(.Missing(.Path { .. }))
+    }
+}

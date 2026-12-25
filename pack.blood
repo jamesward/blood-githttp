@@ -1,0 +1,225 @@
+/// Packfiles, version 2 (and 3, which is the same): a header, the objects, each a type, a size
+/// and zlib data, and a SHA-1 of everything before it. Deltas are resolved against bases in the
+/// same pack; a thin pack, whose bases are elsewhere, is refused.
+/// https://git-scm.com/docs/pack-format
+namespace githttp
+
+/// The objects of a pack, by id.
+pub struct githttp.Pack {
+    priv objects: Vec<githttp.Object>
+    /// `(id, index in objects)`, sorted by id, one entry per id.
+    priv index: Vec<(githttp.ObjectId, u64)>
+}
+
+/// Every object in the pack, in no particular order; an object the pack holds twice is here twice.
+pub fn githttp.Pack.objects(p: githttp.Pack) -> [githttp.Object] from { p } { p.objects.view_of() }
+
+/// How many objects the pack holds.
+pub fn githttp.Pack.len(p: githttp.Pack) -> u64 { p.objects.len() }
+
+/// The object with id `id`.
+pub fn githttp.Pack.find(p: githttp.Pack, id: githttp.ObjectId) -> Option<view githttp.Object> from { p } {
+    let i = lower_bound(p.index, id)
+    if i < p.index.len() && p.index[i].0 == id { return p.objects.get_view(p.index[i].1) }
+    .None
+}
+
+/// Whether the pack holds `id`.
+pub fn githttp.Pack.contains(p: githttp.Pack, id: githttp.ObjectId) -> bool { p.find(id) is .Some(_) }
+
+/// The objects, taking them.
+pub fn githttp.Pack.into_objects(move p: githttp.Pack) -> Vec<githttp.Object> {
+    let githttp.Pack { objects, .. } = p
+    objects
+}
+
+/// The first index in `index` whose id isn't less than `id`.
+priv fn lower_bound(index: [(githttp.ObjectId, u64)], id: githttp.ObjectId) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = index.len()) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        if index[mid].0 < id { continue(mid + 1, hi) }
+        continue(lo, mid)
+    }
+}
+
+/// What an entry is before deltas are resolved.
+priv enum Base {
+    /// A whole object.
+    Whole(githttp.ObjectKind)
+    /// A delta against the entry with this index.
+    Offset(u64)
+    /// A delta against the object with this id.
+    Ref(githttp.ObjectId)
+}
+
+priv struct Entry {
+    offset: u64
+    base: Base
+    /// The object, or the delta.
+    data: Vec<u8>
+}
+
+/// The pack in `bytes`, checked whole: signature, version, the SHA-1 trailer, that every object
+/// inflates to the size its header declares and that nothing follows the last one, that every
+/// delta resolves within the pack and within `limits`.
+pub fn githttp.parse_pack(bytes: [u8], limits: githttp.Limits) -> githttp.Pack fails { githttp.Error } {
+    let n = bytes.len()
+    if n < 32 { fail githttp.protocol("a pack is cut short") }
+    if !(bytes[0] == 'P' && bytes[1] == 'A' && bytes[2] == 'C' && bytes[3] == 'K') { fail githttp.protocol("a pack doesn't start with PACK") }
+    let version = be32(bytes, 4)
+    if version != 2 && version != 3 { fail githttp.protocol("pack version ${version} isn't supported") }
+    let count = be32(bytes, 8)
+    let digest = std.crypto.sha1(bytes[0..n - 20])
+    if !std.slice.eq(digest[..], bytes[n - 20..n]) { fail githttp.protocol("a pack's checksum doesn't match") }
+    let end = n - 20
+    let entries: Vec<Entry> = []
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let inflated: u64 = 0
+    let pos: u64 = 12
+    for _ in 0..count {
+        if pos >= end { fail githttp.protocol("a pack has fewer objects than it declares") }
+        let offset = pos
+        let (code, size, after) = entry_header(bytes, pos, end)?
+        if size > limits.max_object_bytes { fail too_large(.Object, limits.max_object_bytes) }
+        if size > limits.max_inflated_bytes - inflated { fail too_large(.Inflated, limits.max_inflated_bytes) }
+        let (base, data_at) = match code {
+            1 => (Base.Whole(.Commit), after),
+            2 => (Base.Whole(.Tree), after),
+            3 => (Base.Whole(.Blob), after),
+            4 => (Base.Whole(.Tag), after),
+            6 => {
+                let (back, at) = ofs_distance(bytes, after, end)?
+                if back == 0 || back > offset { fail githttp.protocol("an OFS_DELTA points outside its pack") }
+                let i = entry_at(entries, offset - back) ?? fail githttp.protocol("an OFS_DELTA points between objects")
+                (Base.Offset(i), at)
+            },
+            7 => {
+                if end - after < 20 { fail githttp.protocol("a REF_DELTA is cut short") }
+                let id = githttp.ObjectId.from_raw(bytes[after..after + 20]) ?? fail githttp.protocol("a REF_DELTA is cut short")
+                (Base.Ref(id), after + 20)
+            },
+            _ => fail githttp.protocol("a pack has an object of type ${code}"),
+        }
+        let data: Vec<u8> = []
+        let options = std.compress.deflate.Options { max_out: size, size_hint: size }
+        let got = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(bytes[data_at..end], options, mut scratch, mut data) catch {
+            std.compress.deflate.Error.OutputTooLarge => fail githttp.protocol("an object inflates to more than its header declares"),
+            _ => fail githttp.protocol("an object's zlib data is broken"),
+        }
+        if got.written != size { fail githttp.protocol("an object inflates to less than its header declares") }
+        inflated += size
+        entries.push(Entry { offset, base, data })
+        pos = data_at + got.consumed
+    }
+    if pos != end { fail githttp.protocol("a pack has bytes after its last object") }
+    resolve(move entries, limits, inflated)?
+}
+
+/// The pack's objects, deltas applied from their bases outward.
+priv fn resolve(move entries: Vec<Entry>, limits: githttp.Limits, inflated_before: u64) -> githttp.Pack fails { githttp.Error } {
+    let count = entries.len()
+    let unresolved = std.u64.MAX
+    // Each entry's object in `objects`, once it has one.
+    let slot: Vec<u64> = Vec.filled(count, unresolved)
+    // The deltas against each entry, and those against an id: `(base id, entry)`, sorted.
+    let by_offset: Vec<Vec<u64>> = []
+    for _ in 0..count { by_offset.push([]) }
+    let by_id: Vec<(githttp.ObjectId, u64)> = []
+    let objects: Vec<githttp.Object> = []
+    // `(entry, depth)`: entries whose object is made and whose deltas are still to apply.
+    let ready: Vec<(u64, u64)> = []
+    for i in 0..count {
+        match entries[i].base {
+            .Whole(kind) => {
+                let data = std.mem.take(mut entries[i].data)
+                objects.push(githttp.Object.new(kind, move data))
+                slot[i] = objects.len() - 1
+                ready.push((i, 0))
+            },
+            .Offset(b) => by_offset[b].push(i),
+            .Ref(id) => by_id.push((id.clone(), i)),
+        }
+    }
+    by_id.sort_by { a, b => a.0.cmp(b.0) }
+    let inflated = inflated_before
+    while (try ready.pop()).ok() is .Some((i, depth)) {
+        let base_at = slot[i]
+        let base_id = objects[base_at].id.clone()
+        let kind = objects[base_at].kind
+        let deltas = std.mem.take(mut by_offset[i])
+        let from = lower_bound(by_id, base_id)
+        for k in from..by_id.len() {
+            if by_id[k].0 != base_id { break }
+            deltas.push(by_id[k].1)
+        }
+        for d in deltas {
+            // An id the pack holds twice: its deltas were applied already.
+            if slot[d] != unresolved { continue }
+            if depth + 1 > limits.max_delta_depth { fail too_large(.DeltaDepth, limits.max_delta_depth) }
+            let room = limits.max_inflated_bytes - inflated
+            let cap = if room < limits.max_object_bytes { room } else { limits.max_object_bytes }
+            let made = githttp.apply_delta(objects[slot[i]].data.view_of(), entries[d].data.view_of(), cap) catch {
+                githttp.Error.TooLarge { .. } => fail too_large(if room < limits.max_object_bytes { .Inflated } else { .Object }, if room < limits.max_object_bytes { limits.max_inflated_bytes } else { limits.max_object_bytes }),
+                e => fail e,
+            }
+            inflated += made.len()
+            entries[d].data = []
+            objects.push(githttp.Object.new(kind, move made))
+            slot[d] = objects.len() - 1
+            ready.push((d, depth + 1))
+        }
+    }
+    for i in 0..count {
+        if slot[i] == unresolved { fail githttp.protocol("a delta's base isn't in the pack (thin packs aren't supported)") }
+    }
+    let index: Vec<(githttp.ObjectId, u64)> = []
+    for i in 0..objects.len() { index.push((objects[i].id.clone(), i)) }
+    index.sort_by { a, b => a.0.cmp(b.0) }
+    index.dedup_by { a, b => a.0 == b.0 }
+    githttp.Pack { objects, index }
+}
+
+/// The index of the entry starting at `offset`.
+priv fn entry_at(entries: [Entry], offset: u64) -> Option<u64> {
+    let at = loop (lo: u64 = 0, hi: u64 = entries.len()) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        if entries[mid].offset < offset { continue(mid + 1, hi) }
+        continue(lo, mid)
+    }
+    if at < entries.len() && entries[at].offset == offset { .Some(at) } else { .None }
+}
+
+/// An entry's type code, its size, and where what follows the header starts: the type in bits
+/// 4-6 of the first byte, the size in its low four bits and then seven more per byte, as long
+/// as the high bit is set.
+priv fn entry_header(bytes: [u8], at: u64, end: u64) -> (u8, u64, u64) fails { githttp.Error } {
+    let first = bytes[at]
+    let code = (first >> 4) & 7
+    let size = (first & 15).to_u64()
+    loop (i: u64 = at + 1, shift: u64 = 4, more: bool = first & 0x80 != 0, value: u64 = size) {
+        if !more { break (code, value, i) }
+        if i >= end { fail githttp.protocol("an object header is cut short") }
+        if shift > 57 { fail githttp.protocol("an object header's size is too long") }
+        let b = bytes[i]
+        continue(i + 1, shift + 7, b & 0x80 != 0, value | ((b & 0x7f).to_u64() << shift))
+    }
+}
+
+/// An OFS_DELTA's distance back to its base, and where its data starts: seven bits per byte,
+/// most significant first, adding one before each shift.
+priv fn ofs_distance(bytes: [u8], at: u64, end: u64) -> (u64, u64) fails { githttp.Error } {
+    loop (i: u64 = at, value: u64 = 0, first: bool = true) {
+        if i >= end { fail githttp.protocol("an OFS_DELTA is cut short") }
+        if value > (std.u64.MAX >> 8) { fail githttp.protocol("an OFS_DELTA distance is too long") }
+        let b = bytes[i]
+        let v = if first { (b & 0x7f).to_u64() } else { ((value + 1) << 7) | (b & 0x7f).to_u64() }
+        if b & 0x80 == 0 { break (v, i + 1) }
+        continue(i + 1, v, false)
+    }
+}
+
+priv fn be32(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 24) | (bytes[at + 1].to_u64() << 16) | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
+}

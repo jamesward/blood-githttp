@@ -1,0 +1,103 @@
+/// Object ids (SHA-1, the only object format this client speaks) and object kinds.
+namespace githttp
+
+/// A git object id: a SHA-1, kept as 40 lowercase hex digits.
+@derive(std.Eq, std.Ord, std.Hash, std.Show)
+pub struct githttp.ObjectId {
+    priv hex: str
+}
+
+/// `text` as an object id: exactly 40 hex digits (either case; kept lowercase).
+pub fn githttp.ObjectId.parse(text: str) -> Option<githttp.ObjectId> {
+    if text.len() != 40 { return .None }
+    let out = ""
+    for i in 0..40 {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
+            out.push_byte(c)
+        } else if c >= 'A' && c <= 'F' {
+            out.push_byte(c - 'A' + 'a')
+        } else {
+            return .None
+        }
+    }
+    .Some(githttp.ObjectId { hex: out })
+}
+
+/// The id whose 20 raw bytes are `raw` (`raw.len()` must be 20).
+pub fn githttp.ObjectId.from_raw(raw: [u8]) -> Option<githttp.ObjectId> {
+    if raw.len() != 20 { return .None }
+    .Some(githttp.ObjectId { hex: githttp.hex(raw) })
+}
+
+/// The 40 lowercase hex digits.
+pub fn githttp.ObjectId.hex(id: githttp.ObjectId) -> str { id.hex.clone() }
+
+priv const HEX: [u8; 16] = b"0123456789abcdef"
+
+priv fn githttp.hex(raw: [u8]) -> str {
+    let out = ""
+    for b in raw {
+        out.push_byte(HEX[(b >> 4).to_u64()] & 127)
+        out.push_byte(HEX[(b & 15).to_u64()] & 127)
+    }
+    out
+}
+
+/// What an object is.
+@derive(Copy, std.Eq, std.Show)
+pub enum githttp.ObjectKind {
+    Commit
+    Tree
+    Blob
+    Tag
+}
+
+/// The name git hashes and prints for the kind: `commit`, `tree`, `blob`, `tag`.
+pub fn githttp.ObjectKind.name(k: githttp.ObjectKind) -> str {
+    match k {
+        .Commit => "commit",
+        .Tree => "tree",
+        .Blob => "blob",
+        .Tag => "tag",
+    }
+}
+
+/// The id of an object of kind `kind` holding `data`: the SHA-1 of `"<kind> <len>\0"`, then `data`.
+pub fn githttp.object_id(kind: githttp.ObjectKind, data: [u8]) -> githttp.ObjectId {
+    let h = std.crypto.Sha1.new()
+    let head = std.bytes.Bytes.new()
+    head.push_str(kind.name())
+    head.push_byte(' ')
+    head.push_u64(data.len())
+    head.push_byte(0)
+    h.update(head.view_of())
+    h.update(data)
+    let digest = h.finish()
+    githttp.ObjectId { hex: githttp.hex(digest[..]) }
+}
+
+/// One object of a pack: its id is always the SHA-1 of its kind and data, computed here.
+pub struct githttp.Object {
+    priv id: githttp.ObjectId
+    priv kind: githttp.ObjectKind
+    priv data: Vec<u8>
+}
+
+/// The object of kind `kind` holding `data`, with its id.
+pub fn githttp.Object.new(kind: githttp.ObjectKind, move data: Vec<u8>) -> githttp.Object {
+    let id = githttp.object_id(kind, data.view_of())
+    githttp.Object { id, kind, data }
+}
+
+pub fn githttp.Object.id(o: githttp.Object) -> githttp.ObjectId { o.id.clone() }
+
+pub fn githttp.Object.kind(o: githttp.Object) -> githttp.ObjectKind { o.kind }
+
+pub fn githttp.Object.data(o: githttp.Object) -> [u8] from { o } { o.data.view_of() }
+
+/// The object's data, taking it.
+pub fn githttp.Object.into_data(move o: githttp.Object) -> Vec<u8> {
+    let githttp.Object { data, .. } = o
+    data
+}

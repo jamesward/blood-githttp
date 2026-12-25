@@ -1,0 +1,115 @@
+/// What can go wrong reading a repository, sorted by what a caller does about it: it isn't
+/// there, it's larger than a limit allows, or it couldn't be read.
+namespace githttp
+
+/// Why a repository, or part of it, can't be read.
+@derive(std.Eq, std.Show)
+pub enum githttp.Error {
+    /// It isn't there: no such repository (or a private one), ref, path or object.
+    Missing(githttp.Missing)
+    /// It's larger than `limit` allows (`max` is that limit).
+    TooLarge { limit: githttp.Limit, max: u64 }
+    /// It couldn't be read: the network, the server, or what the server sent.
+    Failed(githttp.Failure)
+}
+
+/// What isn't there.
+@derive(std.Eq, std.Show)
+pub enum githttp.Missing {
+    /// The server answered 401, 404 or 410: GitHub answers 401 for a repository that is
+    /// missing or private.
+    Repository { url: str }
+    Ref { name: str }
+    /// `path` isn't a directory in the commit's tree.
+    Path { path: str }
+    /// The server doesn't have the object, or won't send it.
+    Object { id: str }
+}
+
+/// Which limit of `githttp.Limits` was reached.
+@derive(Copy, std.Eq, std.Show)
+pub enum githttp.Limit {
+    Response
+    Object
+    Inflated
+    DeltaDepth
+    Files
+    Trees
+    Bytes
+}
+
+/// Why a repository couldn't be read.
+@derive(std.Eq, std.Show)
+pub enum githttp.Failure {
+    /// The server couldn't be reached, or the exchange broke off.
+    Network { reason: str }
+    /// The server answered with an HTTP status that means neither success nor "not there".
+    Status { status: u16 }
+    /// The server doesn't speak what this client needs: smart HTTP, protocol version 2, `fetch`
+    /// with `filter` and `shallow`, SHA-1 object ids.
+    Unsupported { reason: str }
+    /// What the server sent doesn't follow the protocol: framing, a pack, an object.
+    Protocol { reason: str }
+    /// The server reported an error (an `ERR` line, or side-band channel 3).
+    Remote { message: str }
+}
+
+/// What the error says, in a sentence.
+pub fn githttp.Error.message(e: githttp.Error) -> str {
+    match e {
+        .Missing(m) => match m {
+            .Repository { url } => "no such public repository: ${url}",
+            .Ref { name } => "no such ref: ${name}",
+            .Path { path } => "no such directory: ${path}",
+            .Object { id } => "the server doesn't have object ${id}",
+        },
+        .TooLarge { limit, max } => "larger than the ${githttp.limit_name(limit)} limit of ${max}",
+        .Failed(f) => match f {
+            .Network { reason } => "the server can't be reached: ${reason}",
+            .Status { status } => "the server answered HTTP ${status}",
+            .Unsupported { reason } => "the server isn't supported: ${reason}",
+            .Protocol { reason } => "the server broke the protocol: ${reason}",
+            .Remote { message } => "the server failed: ${message}",
+        },
+    }
+}
+
+priv fn githttp.limit_name(l: githttp.Limit) -> str {
+    match l {
+        .Response => "response bytes",
+        .Object => "object bytes",
+        .Inflated => "inflated bytes",
+        .DeltaDepth => "delta chain depth",
+        .Files => "file count",
+        .Trees => "tree count",
+        .Bytes => "total file bytes",
+    }
+}
+
+/// A protocol failure: what the server sent is wrong.
+pub fn githttp.protocol(reason: str) -> githttp.Error { githttp.Error.Failed(.Protocol { reason: reason.clone() }) }
+
+priv fn githttp.too_large(limit: githttp.Limit, max: u64) -> githttp.Error { githttp.Error.TooLarge { limit, max } }
+
+/// The bounds on what one remote may make this client receive, inflate and keep. Every
+/// response, pack and object is untrusted: a size a server declares is checked against these
+/// before anything is allocated for it.
+@derive(Copy, std.Eq, std.Show)
+pub struct githttp.Limits {
+    /// The most bytes one HTTP response may have.
+    pub max_response_bytes: u64 = 67_108_864
+    /// The most bytes one object may have, inflated (or rebuilt from a delta).
+    pub max_object_bytes: u64 = 33_554_432
+    /// The most bytes one pack may inflate to, deltas and the objects rebuilt from them counted.
+    pub max_inflated_bytes: u64 = 134_217_728
+    /// The longest chain of deltas to an object's base.
+    pub max_delta_depth: u64 = 4_095
+    /// `read_subtree`: the most files it answers, counted from the trees before any is fetched.
+    pub max_files: u64 = 5_000
+    /// `read_subtree`: the most trees it reads, counted the same way (a tree held twice counts twice).
+    pub max_trees: u64 = 5_000
+    /// `read_subtree`: the most bytes the files may have together.
+    pub max_total_bytes: u64 = 33_554_432
+    /// `read_subtree`: how many blobs one fetch asks for (`0` counts as `1`).
+    pub blob_batch: u64 = 256
+}

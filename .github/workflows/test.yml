@@ -1,0 +1,30 @@
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # Blood compiles through Clang and links with lld.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+
+      # Installs the toolchain the workspace pins (`toolchain:`).
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.23
+
+      - run: blood --version
+      # The tests serve repositories with the runner's `git`.
+      - run: git --version
+      # Fetch the dependencies `package.lock` pins.
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test

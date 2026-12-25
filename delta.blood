@@ -1,0 +1,59 @@
+/// Git's delta format, which OFS_DELTA and REF_DELTA pack entries hold: the base's size, the
+/// result's size, then instructions that copy from the base or insert new bytes.
+/// https://git-scm.com/docs/pack-format#_deltified_representation
+namespace githttp
+
+/// `delta` applied to `base`. The result may have at most `max_out` bytes; a delta that says
+/// it has more fails `TooLarge` before anything is allocated for it. A delta that doesn't fit
+/// its base, reads past its end, or doesn't build exactly the size it declares fails `Protocol`.
+pub fn githttp.apply_delta(base: [u8], delta: [u8], max_out: u64) -> Vec<u8> fails { githttp.Error } {
+    let (source_size, at) = delta_size(delta, 0)?
+    if source_size != base.len() { fail githttp.protocol("a delta's base has the wrong size") }
+    let (target_size, start) = delta_size(delta, at)?
+    if target_size > max_out { fail too_large(.Object, max_out) }
+    let out = std.bytes.Bytes.with_capacity(target_size)
+    loop (i: u64 = start) {
+        if i >= delta.len() { break }
+        let op = delta[i]
+        if op & 0x80 != 0 {
+            // Copy: the bits of `op` say which bytes of the offset and size follow.
+            let j = i + 1
+            let offset: u64 = 0
+            let size: u64 = 0
+            for bit in 0u64..7 {
+                if op & (1u8 << bit.to_u8()) != 0 {
+                    if j >= delta.len() { fail githttp.protocol("a delta copy is cut short") }
+                    let v = delta[j].to_u64()
+                    if bit < 4 { offset |= v << (bit * 8) } else { size |= v << ((bit - 4) * 8) }
+                    j += 1
+                }
+            }
+            if size == 0 { size = 0x10000 }
+            if offset > base.len() || size > base.len() - offset { fail githttp.protocol("a delta copies from past its base") }
+            if size > target_size - out.len() { fail githttp.protocol("a delta builds more than it declares") }
+            out.push_bytes(base[offset..offset + size])
+            continue(j)
+        }
+        if op == 0 { fail githttp.protocol("a delta has the reserved instruction 0") }
+        let n = op.to_u64()
+        if n > delta.len() - (i + 1) { fail githttp.protocol("a delta insert is cut short") }
+        if n > target_size - out.len() { fail githttp.protocol("a delta builds more than it declares") }
+        out.push_bytes(delta[i + 1..i + 1 + n])
+        continue(i + 1 + n)
+    }
+    if out.len() != target_size { fail githttp.protocol("a delta builds less than it declares") }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The size at `at` in a delta's header, and where what follows starts: little-endian groups of
+/// seven bits, the high bit set on every byte but the last.
+priv fn delta_size(delta: [u8], at: u64) -> (u64, u64) fails { githttp.Error } {
+    loop (i: u64 = at, shift: u64 = 0, value: u64 = 0) {
+        if i >= delta.len() { fail githttp.protocol("a delta header is cut short") }
+        if shift > 56 { fail githttp.protocol("a delta header size is too long") }
+        let b = delta[i]
+        let v = value | ((b & 0x7f).to_u64() << shift)
+        if b & 0x80 == 0 { break (v, i + 1) }
+        continue(i + 1, shift + 7, v)
+    }
+}
