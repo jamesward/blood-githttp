@@ -429,3 +429,36 @@ test "remote: a hostile tree with names that lead out of the directory is refuse
         assert (try githttp.Path.parse("skills/../../../tmp")).err() is .Some(.Missing(.Path { .. }))
     }
 }
+
+test "remote: the stand-in serves <root>/<owner>/<name> at /<owner>/<name>, as GitHub lays them out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("githttp-owner")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let dir = "${root}/acme/tools.git"
+        githttp.testing.init(dir)?
+        githttp.testing.write(dir, "skills/a/SKILL.md", b"A\n")?
+        let _ = githttp.testing.sh(dir, "git add -A && git commit -q -m one")?
+        let (l, port) = githttp.testing.listen()?
+        defer std.sys.Net.close_quiet(move l)
+        let result = provide { githttp.testing.UploadPack(root, githttp.testing.Options {}) } {
+            scope {
+                let server = fork { try githttp.testing.serve(l) }
+                defer std.tasks.Task.cancel(move server)
+                provide { githttp.Transport.Live(local()) } {
+                    try {
+                        let remote = githttp.connect(githttp.Repo.parse("http://127.0.0.1:${port}/acme/tools.git")?, githttp.Limits {})?
+                        let refs = githttp.ls_refs(remote, ["HEAD"])?
+                        let head = (githttp.find_ref(refs, "HEAD") ?? fail githttp.Error.Missing(.Ref { name: "HEAD" })).target()
+                        let files = githttp.read_subtree(remote, head, githttp.Path.parse("skills")?)?
+                        let missing = try githttp.connect(githttp.Repo.parse("http://127.0.0.1:${port}/acme/nope.git")?, githttp.Limits {})
+                        (files.len(), missing)
+                    }
+                }
+            }
+        }
+        let (n, missing) = result?
+        assert n == 1
+        assert missing is .Err(.Missing(.Repository { .. }))
+    }
+}

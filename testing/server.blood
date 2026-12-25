@@ -14,7 +14,8 @@ pub struct githttp.testing.Options {
 }
 
 /// Serves each repository `<root>/<name>` (a name of letters, digits, `.`, `_` and `-` that
-/// doesn't start with `.`) at `/<name>`: `GET /<name>/info/refs?service=git-upload-pack` runs
+/// doesn't start with `.`) at `/<name>`, and `<root>/<owner>/<name>` at `/<owner>/<name>` as
+/// GitHub lays them out: `GET /<name>/info/refs?service=git-upload-pack` runs
 /// `git upload-pack --advertise-refs --stateless-rpc`, and `POST /<name>/git-upload-pack`
 /// pipes the request body to `git upload-pack --stateless-rpc`, both with
 /// `GIT_PROTOCOL=version=2` when the request's `Git-Protocol` header asks for it. A missing
@@ -23,19 +24,24 @@ pub layer githttp.testing.UploadPack(root: str, options: githttp.testing.Options
     let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/{name}/info/refs", 0)?
-        b.add(.Post, "/{name}/git-upload-pack", 1)?
+        // One name for the first segment: the router refuses two at one place.
+        b.add(.Get, "/{first}/info/refs", 0)?
+        b.add(.Post, "/{first}/git-upload-pack", 1)?
+        b.add(.Get, "/{first}/{name}/info/refs", 2)?
+        b.add(.Post, "/{first}/{name}/git-upload-pack", 3)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
-        let name = req.param(0) ?? ""
-        let dir = "${root}/${name}"
-        if !safe_name(name) || !(is_repo(dir) || is_repo("${dir}/.git")) { return http.Response.status(404) }
+        let owned = req.route_id() >= 2
+        let owner = if owned { req.param(0) ?? "" } else { "x" }
+        let name = req.param(if owned { 1 } else { 0 }) ?? ""
+        let dir = if owned { "${root}/${owner}/${name}" } else { "${root}/${name}" }
+        if !safe_name(owner) || !safe_name(name) || !(is_repo(dir) || is_repo("${dir}/.git")) { return http.Response.status(404) }
         let v2 = options.v2 && (req.header("git-protocol") ?? "").contains("version=2")
         let filter = if options.filter { "true" } else { "false" }
         let env = if v2 { "GIT_PROTOCOL=version=2" } else { "GIT_PROTOCOL=" }
-        if req.route_id() == 0 {
+        if req.route_id() == 0 || req.route_id() == 2 {
             let query = std.text.from_utf8_lossy(req.query())
             if query != "service=git-upload-pack" { return http.Response.status(403) }
             let out = upload_pack(dir, "export ${env}; exec git -c uploadpack.allowFilter=${filter} upload-pack --advertise-refs --stateless-rpc \"$1\"", "") ?? return http.Response.status(500)
