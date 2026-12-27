@@ -20,7 +20,7 @@ priv fn all_ids(dir: str) -> Vec<str> needs { std.sys.Process } fails { githttp.
 
 priv fn ids_of(p: githttp.Pack) -> Vec<str> {
     let ids: Vec<str> = []
-    for o in p.objects() { ids.push(o.id().hex()) }
+    for o in p.objects() { ids.push(o.id().to_hex()) }
     ids.sort()
     ids.dedup()
     ids
@@ -56,7 +56,7 @@ test "pack: git's own packs parse whole, with OFS_DELTA and with REF_DELTA, ever
         assert tags == 1 && commits == 6
         // The data is git's: the big file of the last commit.
         let head_big = std.text.from_utf8_lossy(githttp.testing.sh(dir, "git rev-parse HEAD:big.txt")?.view_of()).trim()
-        let id = githttp.ObjectId.parse(head_big) ?? fail std.NotFound {}
+        let id = sha1_id(head_big) ?? fail std.NotFound {}
         let blob = ofs.find(id) ?? fail std.NotFound {}
         assert std.text.from_utf8_lossy(blob.data()).ends_with("3000\nchange 6\n")
         assert ofs.contains(id) && refs.contains(id)
@@ -165,7 +165,7 @@ test "pack: a declared size is checked before anything is inflated" {
     let data = std.compress.deflate.deflate_zlib(b"hello")
     // A blob of size 5: fine.
     let ok = githttp.parse_pack(one_entry([0x35], data), githttp.Limits {})?
-    assert ok.len() == 1 && ok.objects()[0].id().hex() == githttp.object_id(.Blob, b"hello").hex()
+    assert ok.len() == 1 && ok.objects()[0].id().to_hex() == git.Oid.hash_object(.Sha1, .Blob, b"hello").to_hex()
     // A blob declaring 2^60 bytes.
     let huge = try githttp.parse_pack(one_entry([0xb0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x08], data), githttp.Limits {})
     assert huge.err() is .Some(.TooLarge { limit: .Object, .. })
@@ -184,4 +184,45 @@ test "pack: a declared size is checked before anything is inflated" {
     extra.push_bytes(data)
     extra.push_byte(0)
     assert pack_refused(one_entry([0x35], extra.view_of()))
+}
+
+/// A pack of `hello world` as a blob, and a REF_DELTA of it holding `delta`.
+priv fn with_delta(delta: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("PACK")
+    b.push_u32_be(2)
+    b.push_u32_be(2)
+    b.push_byte(0x3b)
+    b.push_bytes(std.compress.deflate.deflate_zlib(b"hello world"))
+    b.push_byte(0x70 | delta.len().to_u8())
+    let base = git.Oid.hash_object(.Sha1, .Blob, b"hello world")
+    for i in 0u64..20 { b.push_byte(base.byte(i)) }
+    b.push_bytes(std.compress.deflate.deflate_zlib(delta))
+    for _ in 0u64..20 { b.push_byte(0) }
+    rechecksum(std.bytes.Bytes.into_vec(move b))
+}
+
+test "pack: a delta's result counts against the limits, and a broken delta is refused" {
+    // Copy `hello`, insert ` yo`, copy ` world`.
+    let yo: Vec<u8> = [11, 14, 0x90, 5, 3, ' ', 'y', 'o', 0x91, 5, 6]
+    let p = githttp.parse_pack(with_delta(yo), githttp.Limits {})?
+    assert p.contains(git.Oid.hash_object(.Sha1, .Blob, b"hello yo world"))
+    let r = try githttp.parse_pack(with_delta(yo), githttp.Limits { max_object_bytes: 13 })
+    assert r.err() is .Some(.TooLarge { limit: .Object, max: 13 })
+    // 11 bytes and a delta of 11: 14 more don't fit in 35.
+    let all = try githttp.parse_pack(with_delta(yo), githttp.Limits { max_inflated_bytes: 35 })
+    assert all.err() is .Some(.TooLarge { limit: .Inflated, max: 35 })
+    // A result of 2^56 bytes, refused before anything is made for it.
+    let huge = try githttp.parse_pack(with_delta([11, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]), githttp.Limits {})
+    assert huge.err() is .Some(.TooLarge { .. })
+    let broken: Vec<Vec<u8>> = [
+        // Another base's size, a copy past the base, an insert past the delta, the reserved 0.
+        [10, 14, 0x90, 5], [11, 5, 0x91, 0xff, 5], [11, 5, 5, 'a', 'b'], [11, 1, 0],
+        // More than it declares, less than it declares, and a header cut short.
+        [11, 3, 0x90, 5], [11, 14, 0x90, 5], [0x8b],
+    ]
+    for d in broken {
+        let e = try githttp.parse_pack(with_delta(d), githttp.Limits {})
+        assert e.err() is .Some(.Failed(.Protocol { reason: "a delta is broken" }))
+    }
 }

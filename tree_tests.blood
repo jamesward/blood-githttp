@@ -1,0 +1,111 @@
+namespace githttp
+
+priv fn obj(kind: git.ObjectKind, s: str) -> githttp.Object { githttp.Object.new(kind, std.bytes.of_str(s)) }
+
+test "object ids: the SHA-1 of the kind, the size and the data, as git computes them" {
+    // `printf 'hello\n' | git hash-object --stdin`, and the empty tree.
+    assert git.Oid.hash_object(.Sha1, .Blob, b"hello\n").to_hex() == "ce013625030ba8dba906f756967f9e9ca394464a"
+    assert git.Oid.hash_object(.Sha1, .Tree, b"").to_hex() == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    assert githttp.Object.new(.Blob, []).id().to_hex() == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+}
+
+test "object ids: 40 hex digits, upper case kept lower, anything else refused" {
+    let id = sha1_id("CE013625030BA8DBA906F756967F9E9CA394464A") ?? fail std.NotFound {}
+    assert id.to_hex() == "ce013625030ba8dba906f756967f9e9ca394464a"
+    assert sha1_id("ce013625030ba8dba906f756967f9e9ca394464") is .None
+    assert sha1_id("ce013625030ba8dba906f756967f9e9ca394464ab") is .None
+    assert sha1_id("ge013625030ba8dba906f756967f9e9ca394464a") is .None
+    // A SHA-256 id, which `git.Oid` reads: not one of ours.
+    let long = "ce013625030ba8dba906f756967f9e9ca394464ace013625030ba8dba906f756"
+    assert git.Oid.try_from_hex(long) is .Some(_) && sha1_id(long) is .None
+}
+
+test "commit: its first line names its tree, whatever comes after" {
+    let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    let whole = "tree ${tree}\nparent ce013625030ba8dba906f756967f9e9ca394464a\nauthor A <a@x> 1 +0000\ncommitter C <c@x> 2 +0000\n\nsubject\n"
+    assert githttp.commit_tree(obj(.Commit, whole))?.to_hex() == tree
+    // Blood's own parser reads the rest.
+    assert git.object.parse_commit(.Sha1, obj(.Commit, whole).data())?.summary == "subject"
+    // An author line without a date, as some old commits have, doesn't hide the tree.
+    let old = obj(.Commit, "tree ${tree}\nauthor nobody\n\nsubject\n")
+    assert githttp.commit_tree(old)?.to_hex() == tree
+    assert (try git.object.parse_commit(.Sha1, old.data())).is_err()
+    // Git goes by the first tree too.
+    assert githttp.commit_tree(obj(.Commit, "tree ${tree}\ntree ce013625030ba8dba906f756967f9e9ca394464a\n\n"))?.to_hex() == tree
+}
+
+priv fn bad_commit(text: str) -> bool { (try githttp.commit_tree(obj(.Commit, text))).is_err() }
+
+test "commit: one that doesn't start with a tree, or has a bad id, or isn't a commit, is refused" {
+    assert bad_commit("")
+    assert bad_commit("author A\ntree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\n")
+    assert bad_commit("tree 4b825dc642cb6eb9a060e54bf8d69288fbee490\n\n")
+    assert bad_commit("tree 4b825dc642cb6eb9a060e54bf8d69288fbee490g\n\n")
+    assert bad_commit("tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+    assert (try githttp.commit_tree(obj(.Blob, "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\n"))).is_err()
+}
+
+/// A tree's bytes, from `(mode, name)` pairs, every entry with the id of the empty blob.
+priv fn tree_bytes(entries: [(str, [u8])]) -> Vec<u8> {
+    let raw = git.Oid.hash_object(.Sha1, .Blob, b"")
+    let out = std.bytes.Bytes.new()
+    for (mode, name) in entries {
+        out.push_str(mode)
+        out.push_byte(' ')
+        out.push_bytes(name)
+        out.push_byte(0)
+        for i in 0u64..20 {
+            let hex = raw.to_hex()
+            out.push_byte(hex_byte(hex.byte(i * 2)) * 16 + hex_byte(hex.byte(i * 2 + 1)))
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn hex_byte(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+test "tree: every kind of entry is read, and a name that isn't UTF-8 is left out" {
+    let t = githttp.Object.new(.Tree, tree_bytes([("100644", b"a.txt"[..]), ("100755", b"run"[..]), ("120000", b"link"[..]), ("40000", b"dir"[..]), ("160000", b"sub"[..]), ("100664", b"old"[..]), ("100644", b"\xff"[..]), ("100644", b"\xfe"[..])]))
+    let es = githttp.parse_tree(t)?
+    assert es.len() == 6
+    assert es[0].is_file() && !es[0].is_executable() && es[0].name == "a.txt"
+    assert es[1].is_file() && es[1].is_executable()
+    assert es[2].is_symlink()
+    assert es[3].is_dir()
+    assert es[4].is_gitlink()
+    assert es[5].is_file() && !es[5].is_executable()
+    assert es[0].oid.to_hex() == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    assert githttp.parse_tree(githttp.Object.new(.Tree, []))?.is_empty()
+}
+
+priv fn bad_tree(move data: Vec<u8>) -> bool { (try githttp.parse_tree(githttp.Object.new(.Tree, move data))).is_err() }
+
+test "tree: names that could lead out of a directory, duplicates, unknown modes and cut entries are refused" {
+    assert bad_tree(tree_bytes([("100644", b".."[..])]))
+    assert bad_tree(tree_bytes([("100644", b"."[..])]))
+    let nothing: Vec<u8> = []
+    assert bad_tree(tree_bytes([("100644", nothing.view_of())]))
+    assert bad_tree(tree_bytes([("100644", b"a/b"[..])]))
+    assert bad_tree(tree_bytes([("40000", b"x"[..]), ("100644", b"x"[..])]))
+    assert bad_tree(tree_bytes([("100644", b".git"[..])]))
+    assert bad_tree(tree_bytes([("20000", b"x"[..])]))
+    assert bad_tree(tree_bytes([("644", b"x"[..])]))
+    let cut = tree_bytes([("100644", b"x"[..])])
+    cut.truncate(cut.len() - 1)
+    assert bad_tree(move cut)
+    assert bad_tree(std.bytes.of_str("100644 x"))
+    assert bad_tree(std.bytes.of_str("100644"))
+    assert (try githttp.parse_tree(obj(.Blob, ""))).is_err()
+}
+
+test "path: segments are checked, the root has none" {
+    assert githttp.Path.parse("skills")?.segments().len() == 1
+    let p = githttp.Path.parse("a/b/c")?
+    assert p.segments().len() == 3 && p.text() == "a/b/c"
+    assert githttp.Path.parse("")? == githttp.Path.root()
+    for bad in ["/", "/a", "a/", "a//b", ".", "..", "a/../b", "a/./b", "a\0b"] {
+        assert (try githttp.Path.parse(bad)).err() is .Some(.Missing(.Path { .. }))
+    }
+    assert githttp.is_safe_segment(b"...")
+    assert githttp.is_safe_segment(b".hidden")
+}

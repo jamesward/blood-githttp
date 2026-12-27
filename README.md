@@ -4,23 +4,29 @@
 
 A read-only client for remote git repositories over smart HTTP, protocol version 2, for
 [Blood](https://github.com/anomalyco/blood), in pure Blood: it never runs `git`. Package and
-namespace `githttp` (Blood bundles a package named `git`, a reader of local repositories).
+namespace `githttp`. It adds the network to `git`, Blood's own reader of local repositories:
+object ids (`git.Oid`), object kinds, tree entries, deltas and the parsing of commits, trees and
+tags are that package's.
 
 > Blood is pre-alpha, and so is this library. HTTPS comes from Blood's `pkg/tls`, which is
 > unaudited.
 
 It lists refs (`ls-refs`), fetches objects (`fetch`, with `deepen` and `filter`), parses packs
-(OFS_DELTA and REF_DELTA, SHA-1 checked) and commit and tree objects, and reads one directory of
+(OFS_DELTA and REF_DELTA, SHA-1 checked), and reads one directory of
 a commit without downloading anything else but the commit and the trees on the way to it.
 
 In `package.blood` (or the `grants` of `workspace.blood`), with the grants its use of Blood's
-`http`, `http.tls` and `tls` needs:
+`git`, `http`, `http.tls` and `tls` needs (`git` brings `diff` and `walk`, which hold native code;
+this package calls neither):
 
 ```blood
 deps: [
-    Dep { name: "githttp", source: .Git { url: "https://github.com/jamesward/blood-githttp", branch: "main" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Dep { name: "githttp", source: .Git { url: "https://github.com/jamesward/blood-githttp", branch: "main" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
 ]
 grants: [
+    Grant { via: ["githttp", "git"], caps: [.Env, .Fs] }
+    Grant { via: ["githttp", "git", "diff"], allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+    Grant { via: ["githttp", "git", "walk"], caps: [.Env, .Fs], allow_ffi: true }
     Grant { via: ["githttp", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     Grant { via: ["githttp", "http.tls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     Grant { via: ["githttp", "tls"], caps: [.Fs] }
@@ -52,7 +58,7 @@ each a protocol v2 `fetch`:
 
 It answers regular and executable files only, with their paths below the directory. Symbolic
 links, submodules and names that aren't UTF-8 are left out. A tree entry named `""`, `.` or `..`,
-or with a `/` or NUL, fails the read.
+`.git`, or with a `/`, fails the read.
 
 ## Limits
 

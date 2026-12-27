@@ -25,21 +25,21 @@ pub struct githttp.File {
 /// `max_files` files or `max_trees` trees fail `TooLarge` before any blob is fetched, and more
 /// than `max_total_bytes` bytes as soon as the blobs that pass it arrive. A `path` that isn't a
 /// directory fails `Missing(Path)`.
-pub fn githttp.read_subtree(remote: githttp.Remote, commit: githttp.ObjectId, path: githttp.Path) -> Vec<githttp.File> needs { githttp.Transport } fails { githttp.Error } {
+pub fn githttp.read_subtree(remote: githttp.Remote, commit: git.Oid, path: githttp.Path) -> Vec<githttp.File> needs { githttp.Transport } fails { githttp.Error } {
     let limits = remote.limits
-    let first = githttp.fetch(remote, githttp.FetchRequest { wants: [commit.clone()], deepen: .Some(1), filter: .Some(.Tree(0)) })?
-    let c = first.pack.find(commit) ?? fail githttp.protocol("the server didn't send commit ${commit.hex}")
-    let tree = githttp.parse_commit(c)?.tree
+    let first = githttp.fetch(remote, githttp.FetchRequest { wants: [commit], deepen: .Some(1), filter: .Some(.Tree(0)) })?
+    let c = first.pack.find(commit) ?? fail githttp.protocol("the server didn't send commit ${commit}")
+    let tree = githttp.commit_tree(c)?
     for segment in path.segments {
-        let got = githttp.fetch(remote, githttp.FetchRequest { wants: [tree.clone()], filter: .Some(.Tree(0)) })?
-        let t = got.pack.find(tree) ?? fail githttp.protocol("the server didn't send tree ${tree.hex}")
-        let next: Option<githttp.ObjectId> = .None
+        let got = githttp.fetch(remote, githttp.FetchRequest { wants: [tree], filter: .Some(.Tree(0)) })?
+        let t = got.pack.find(tree) ?? fail githttp.protocol("the server didn't send tree ${tree}")
+        let next: Option<git.Oid> = .None
         for e in githttp.parse_tree(t)? {
-            if e.mode == .Directory && std.slice.eq(e.name.view_of(), std.bytes.of_str(segment).view_of()) { next = .Some(e.id.clone()) }
+            if e.is_dir() && e.name == segment { next = .Some(e.oid) }
         }
         tree = next ?? fail githttp.Error.Missing(.Path { path: path.text() })
     }
-    let trees = githttp.fetch(remote, githttp.FetchRequest { wants: [tree.clone()], filter: .Some(.BlobNone) })?
+    let trees = githttp.fetch(remote, githttp.FetchRequest { wants: [tree], filter: .Some(.BlobNone) })?
     let listed = list_files(trees.pack, tree, limits)?
     read_blobs(remote, move listed)?
 }
@@ -48,31 +48,28 @@ pub fn githttp.read_subtree(remote: githttp.Remote, commit: githttp.ObjectId, pa
 priv struct Listed {
     path: str
     executable: bool
-    blob: githttp.ObjectId
+    blob: git.Oid
 }
 
 /// The files under `root`, every tree on the way read from `pack`.
-priv fn list_files(pack: githttp.Pack, root: githttp.ObjectId, limits: githttp.Limits) -> Vec<Listed> fails { githttp.Error } {
+priv fn list_files(pack: githttp.Pack, root: git.Oid, limits: githttp.Limits) -> Vec<Listed> fails { githttp.Error } {
     let out: Vec<Listed> = []
     // `(path of the tree, its id)`: trees still to read. Each one read counts, even one read
     // before at another path, so a tree holding the same tree many times can't make this loop
     // for long.
-    let todo: Vec<(str, githttp.ObjectId)> = [("", root.clone())]
+    let todo: Vec<(str, git.Oid)> = [("", root)]
     let read: u64 = 0
     while (try todo.pop()).ok() is .Some((dir, id)) {
         read += 1
         if read > limits.max_trees { fail too_large(.Trees, limits.max_trees) }
-        let t = pack.find(id) ?? fail githttp.protocol("the server didn't send tree ${id.hex}")
+        let t = pack.find(id) ?? fail githttp.protocol("the server didn't send tree ${id}")
         for e in githttp.parse_tree(t)? {
-            let name = (try std.text.from_utf8_slice(e.name.view_of())).ok() ?? continue
-            let p = if dir.is_empty() { name } else { "${dir}/${name}" }
-            match e.mode {
-                .Directory => todo.push((p, e.id.clone())),
-                .Regular | .Executable => {
-                    if out.len() >= limits.max_files { fail too_large(.Files, limits.max_files) }
-                    out.push(Listed { path: p, executable: e.mode == .Executable, blob: e.id.clone() })
-                },
-                .Symlink | .Gitlink => {},
+            let p = if dir.is_empty() { e.name.clone() } else { "${dir}/${e.name}" }
+            if e.is_dir() {
+                todo.push((p, e.oid))
+            } else if e.is_file() {
+                if out.len() >= limits.max_files { fail too_large(.Files, limits.max_files) }
+                out.push(Listed { path: p, executable: e.is_executable(), blob: e.oid })
             }
         }
     }
@@ -82,8 +79,8 @@ priv fn list_files(pack: githttp.Pack, root: githttp.ObjectId, limits: githttp.L
 /// The files, with their blobs fetched a batch at a time.
 priv fn read_blobs(remote: githttp.Remote, move listed: Vec<Listed>) -> Vec<githttp.File> needs { githttp.Transport } fails { githttp.Error } {
     let limits = remote.limits
-    let ids: Vec<githttp.ObjectId> = []
-    for f in listed { ids.push(f.blob.clone()) }
+    let ids: Vec<git.Oid> = []
+    for f in listed { ids.push(f.blob) }
     ids.sort()
     ids.dedup()
     let batch = if limits.blob_batch == 0 { 1 } else { limits.blob_batch }
@@ -93,8 +90,8 @@ priv fn read_blobs(remote: githttp.Remote, move listed: Vec<Listed>) -> Vec<gith
     let from: u64 = 0
     while from < ids.len() {
         let to = if ids.len() - from > batch { from + batch } else { ids.len() }
-        let wants: Vec<githttp.ObjectId> = []
-        for i in from..to { wants.push(ids[i].clone()) }
+        let wants: Vec<git.Oid> = []
+        for i in from..to { wants.push(ids[i]) }
         let got = githttp.fetch(remote, githttp.FetchRequest { wants })?
         for i in 0..listed.len() {
             if datas[i] is .Some(_) { continue }
@@ -111,7 +108,7 @@ priv fn read_blobs(remote: githttp.Remote, move listed: Vec<Listed>) -> Vec<gith
     }
     let out: Vec<githttp.File> = []
     for i in 0..listed.len() {
-        let data = std.mem.take(mut datas[i]) ?? fail githttp.protocol("the server didn't send blob ${listed[i].blob.hex}")
+        let data = std.mem.take(mut datas[i]) ?? fail githttp.protocol("the server didn't send blob ${listed[i].blob}")
         out.push(githttp.File { path: listed[i].path.clone(), executable: listed[i].executable, data })
     }
     out

@@ -19,7 +19,7 @@ priv layer Watching(move seen: std.sync.Shared<std.sync.Mutex<Watched>>): githtt
         let ids: Vec<str> = []
         let fetched = try githttp.parse_fetch_response(reply.body.view_of(), githttp.Limits {})
         if fetched is .Ok(f) {
-            for o in f.pack.objects() { ids.push(o.id().hex()) }
+            for o in f.pack.objects() { ids.push(o.id().to_hex()) }
         }
         std.sync.Shared.with_mutex(seen) { mut w =>
             w.posts += 1
@@ -51,9 +51,9 @@ priv fn sample(root: str) needs { std.sys.Process, std.sys.Fs } fails { githttp.
     let _ = githttp.testing.sh(dir, "chmod +x skills/a/run.sh && ln -s ../../README.md skills/a/link && head -c 300000 /dev/urandom > big.bin && git add -A && git update-index --add --cacheinfo 160000,ce013625030ba8dba906f756967f9e9ca394464a,skills/sub && git commit -q -m one && git tag -a v1 -m 'tag one' && git branch feature && echo two > skills/a/two.txt && git add -A && git commit -q -m two")?
 }
 
-priv fn rev(root: str, what: str) -> githttp.ObjectId needs { std.sys.Process } fails { githttp.testing.ScriptFailed, std.NotFound } {
+priv fn rev(root: str, what: str) -> git.Oid needs { std.sys.Process } fails { githttp.testing.ScriptFailed, std.NotFound } {
     let out = githttp.testing.sh("${root}/r", "git rev-parse '${what}'")?
-    githttp.ObjectId.parse(std.text.from_utf8_lossy(out.view_of()).trim()) ?? fail std.NotFound {}
+    sha1_id(std.text.from_utf8_lossy(out.view_of()).trim()) ?? fail std.NotFound {}
 }
 
 priv fn local() -> githttp.HttpConfig { githttp.HttpConfig { allow_http: true, allow_private: true } }
@@ -116,10 +116,10 @@ test "remote: refs, then the skills/ directory alone, against git upload-pack ov
         let allowed = githttp.testing.sh("${root}/r", "{ git rev-parse HEAD HEAD^{tree} HEAD:skills; git ls-tree -r -t HEAD skills | awk '$$2 != \"commit\" {print $$3}'; } | sort -u")?
         let allowed_ids = std.text.from_utf8_lossy(allowed.view_of()).trim().lines()
         for id in ids { assert allowed_ids.contains(id) }
-        assert !ids.contains(rev(root, "HEAD:big.bin")?.hex())
-        assert !ids.contains(rev(root, "HEAD:deep")?.hex())
-        assert !ids.contains(rev(root, "HEAD:README.md")?.hex())
-        assert !ids.contains(rev(root, "HEAD~1")?.hex())
+        assert !ids.contains(rev(root, "HEAD:big.bin")?.to_hex())
+        assert !ids.contains(rev(root, "HEAD:deep")?.to_hex())
+        assert !ids.contains(rev(root, "HEAD:README.md")?.to_hex())
+        assert !ids.contains(rev(root, "HEAD~1")?.to_hex())
     }
 }
 
@@ -147,10 +147,10 @@ test "remote: a server sends what is wanted even when a filter would leave it ou
                     provide { githttp.Transport.Live(local()), Watching(watched()) } {
                         try {
                             let remote = remote_at(port, "r", githttp.Limits {})?
-                            let a = githttp.fetch(remote, githttp.FetchRequest { wants: [tree.clone()], filter: .Some(.Tree(0)) })?
-                            let b = githttp.fetch(remote, githttp.FetchRequest { wants: [blob.clone()], filter: .Some(.BlobNone) })?
-                            let c = githttp.fetch(remote, githttp.FetchRequest { wants: [skills.clone()], filter: .Some(.BlobNone) })?
-                            let d = githttp.fetch(remote, githttp.FetchRequest { wants: [head.clone()], deepen: .Some(1), filter: .Some(.Tree(0)) })?
+                            let a = githttp.fetch(remote, githttp.FetchRequest { wants: [tree], filter: .Some(.Tree(0)) })?
+                            let b = githttp.fetch(remote, githttp.FetchRequest { wants: [blob], filter: .Some(.BlobNone) })?
+                            let c = githttp.fetch(remote, githttp.FetchRequest { wants: [skills], filter: .Some(.BlobNone) })?
+                            let d = githttp.fetch(remote, githttp.FetchRequest { wants: [head], deepen: .Some(1), filter: .Some(.Tree(0)) })?
                             (a.pack.len(), a.pack.contains(tree), b.pack.len(), b.pack.contains(blob), c.pack.len(), d.pack.len(), d.shallow.len())
                         }
                     }
@@ -188,8 +188,11 @@ test "remote: what isn't there is told apart from what failed" {
                         let path = try githttp.read_subtree(remote, head, githttp.Path.parse("nope")?)
                         let file = try githttp.read_subtree(remote, head, githttp.Path.parse("README.md")?)
                         let nested = try githttp.read_subtree(remote, head, githttp.Path.parse("skills/b/nested")?)
-                        let object = try githttp.read_subtree(remote, githttp.ObjectId.parse("0123456789012345678901234567890123456789") ?? head, githttp.Path.root())
+                        let object = try githttp.read_subtree(remote, sha1_id("0123456789012345678901234567890123456789") ?? head, githttp.Path.root())
                         let not_commit = try githttp.read_subtree(remote, readme, githttp.Path.root())
+                        // Asked of no server: an id of SHA-256, which this client doesn't speak.
+                        let long = git.Oid.zero(.Sha256)
+                        assert (try githttp.fetch(remote, githttp.FetchRequest { wants: [long] })).err() == .Some(githttp.Error.Missing(.Object { id: long.to_hex() }))
                         (repo.err() == .Some(githttp.Error.Missing(.Repository { url: "http://127.0.0.1:${port}/nope" })), no_refs, path, file, nested, object, not_commit)
                     }
                 }
@@ -319,7 +322,7 @@ test "remote: limits on files and trees stop a read before any blob is fetched, 
                     provide { githttp.Transport.Live(local()), Watching(watched()) } {
                         try {
                             let remote = remote_at(port, "r", githttp.Limits { max_response_bytes: 1_000 })?
-                            githttp.fetch(remote, githttp.FetchRequest { wants: [big.clone()] })?.pack.len()
+                            githttp.fetch(remote, githttp.FetchRequest { wants: [big] })?.pack.len()
                         }
                     }
                 }
@@ -353,24 +356,24 @@ test "remote: limits on files and trees stop a read before any blob is fetched, 
 }
 
 /// A tree's bytes from `(mode, name, id)` entries, written as they are.
-priv fn raw_tree(entries: [(str, str, githttp.ObjectId)]) -> Vec<u8> {
+priv fn raw_tree(entries: [(str, str, git.Oid)]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     for (mode, name, id) in entries {
         out.push_str(mode)
         out.push_byte(' ')
         out.push_str(name)
         out.push_byte(0)
-        let hex = id.hex()
+        let hex = id.to_hex()
         for i in 0u64..20 { out.push_byte(hex_byte(hex.byte(i * 2)) * 16 + hex_byte(hex.byte(i * 2 + 1))) }
     }
     std.bytes.Bytes.into_vec(move out)
 }
 
 /// Writes `data` as an object of `kind` in `dir`'s repository without git's checks.
-priv fn literally(dir: str, kind: str, data: [u8]) -> githttp.ObjectId needs { std.sys.Process, std.sys.Fs } fails { githttp.testing.ScriptFailed, std.NotFound } {
+priv fn literally(dir: str, kind: str, data: [u8]) -> git.Oid needs { std.sys.Process, std.sys.Fs } fails { githttp.testing.ScriptFailed, std.NotFound } {
     githttp.testing.write(dir, ".obj", data)?
     let out = githttp.testing.sh(dir, "git hash-object -t ${kind} --literally -w .obj && rm .obj")?
-    githttp.ObjectId.parse(std.text.from_utf8_lossy(out.view_of()).trim()) ?? fail std.NotFound {}
+    sha1_id(std.text.from_utf8_lossy(out.view_of()).trim()) ?? fail std.NotFound {}
 }
 
 test "remote: a hostile tree with names that lead out of the directory is refused, never written as a path" {
@@ -383,23 +386,23 @@ test "remote: a hostile tree with names that lead out of the directory is refuse
         let blob = literally(dir, "blob", b"pwned\n")?
         let ok = literally(dir, "blob", b"fine\n")?
         // skills/../../../tmp/x as trees: tmp holds x, and each `..` holds the next.
-        let tmp = literally(dir, "tree", raw_tree([("100644", "x", blob.clone())]))?
-        let up3 = literally(dir, "tree", raw_tree([("40000", "tmp", tmp.clone())]))?
-        let up2 = literally(dir, "tree", raw_tree([("40000", "..", up3.clone())]))?
-        let up1 = literally(dir, "tree", raw_tree([("40000", "..", up2.clone())]))?
-        let cases: Vec<(str, githttp.ObjectId)> = [
-            ("dotdot", literally(dir, "tree", raw_tree([("40000", "..", up1.clone()), ("100644", "ok.txt", ok.clone())]))?),
-            ("dot", literally(dir, "tree", raw_tree([("40000", ".", tmp.clone())]))?),
-            ("slash", literally(dir, "tree", raw_tree([("100644", "../../x", blob.clone())]))?),
-            ("empty", literally(dir, "tree", raw_tree([("100644", "", blob.clone())]))?),
-            ("absolute", literally(dir, "tree", raw_tree([("100644", "/etc/x", blob.clone())]))?),
+        let tmp = literally(dir, "tree", raw_tree([("100644", "x", blob)]))?
+        let up3 = literally(dir, "tree", raw_tree([("40000", "tmp", tmp)]))?
+        let up2 = literally(dir, "tree", raw_tree([("40000", "..", up3)]))?
+        let up1 = literally(dir, "tree", raw_tree([("40000", "..", up2)]))?
+        let cases: Vec<(str, git.Oid)> = [
+            ("dotdot", literally(dir, "tree", raw_tree([("40000", "..", up1), ("100644", "ok.txt", ok)]))?),
+            ("dot", literally(dir, "tree", raw_tree([("40000", ".", tmp)]))?),
+            ("slash", literally(dir, "tree", raw_tree([("100644", "../../x", blob)]))?),
+            ("empty", literally(dir, "tree", raw_tree([("100644", "", blob)]))?),
+            ("absolute", literally(dir, "tree", raw_tree([("100644", "/etc/x", blob)]))?),
         ]
-        let commits: Vec<(str, githttp.ObjectId)> = []
+        let commits: Vec<(str, git.Oid)> = []
         for (name, skills) in cases {
-            let top = literally(dir, "tree", raw_tree([("40000", "skills", skills.clone())]))?
-            let out = githttp.testing.sh(dir, "git commit-tree ${top.hex()} -m ${name}")?
-            commits.push((name.clone(), githttp.ObjectId.parse(std.text.from_utf8_lossy(out.view_of()).trim()) ?? fail std.NotFound {}))
-            let _ = githttp.testing.sh(dir, "git update-ref refs/heads/${name} ${commits[commits.len() - 1].1.hex()}")?
+            let top = literally(dir, "tree", raw_tree([("40000", "skills", skills)]))?
+            let out = githttp.testing.sh(dir, "git commit-tree ${top.to_hex()} -m ${name}")?
+            commits.push((name.clone(), sha1_id(std.text.from_utf8_lossy(out.view_of()).trim()) ?? fail std.NotFound {}))
+            let _ = githttp.testing.sh(dir, "git update-ref refs/heads/${name} ${commits[commits.len() - 1].1.to_hex()}")?
         }
         let rs = {
             let (l, port) = githttp.testing.listen()?

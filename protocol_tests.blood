@@ -27,8 +27,8 @@ test "ls-refs: ids, peeled ids and symref targets are read, and names compared w
     let head = githttp.find_ref(refs, "HEAD") ?? fail std.NotFound {}
     assert head.symref_target == .Some("refs/heads/main")
     let tag = githttp.find_ref(refs, "refs/tags/v1") ?? fail std.NotFound {}
-    assert tag.id.hex() == B && tag.target().hex() == A
-    assert (githttp.find_ref(refs, "refs/heads/main") ?? fail std.NotFound {}).target().hex() == A
+    assert tag.id.to_hex() == B && tag.target().to_hex() == A
+    assert (githttp.find_ref(refs, "refs/heads/main") ?? fail std.NotFound {}).target().to_hex() == A
     assert githttp.find_ref(refs, "refs/heads/mai") is .None
     assert githttp.parse_ls_refs(pkts(["0000"])?.view_of())?.is_empty()
 }
@@ -64,7 +64,7 @@ priv fn tiny_pack() -> Vec<u8> { one_entry([0x35], std.compress.deflate.deflate_
 test "fetch response: sections, side-band channels and the pack are read" {
     let r = response(["shallow-info", "shallow ${A}", "0001"], tiny_pack(), 7)?
     let f = githttp.parse_fetch_response(r.view_of(), githttp.Limits {})?
-    assert f.shallow.len() == 1 && f.shallow[0].hex() == A
+    assert f.shallow.len() == 1 && f.shallow[0].to_hex() == A
     assert f.pack.len() == 1
     let plain = githttp.parse_fetch_response(response([], tiny_pack(), 1000)?.view_of(), githttp.Limits {})?
     assert plain.shallow.is_empty() && plain.pack.len() == 1

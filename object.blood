@@ -1,0 +1,36 @@
+/// A git object with its id. Ids and kinds are Blood's own `git.Oid` and `git.ObjectKind`; this
+/// client speaks SHA-1, git's default object format, only.
+namespace githttp
+
+/// `text` as a SHA-1 object id: exactly 40 hex digits, of either case. `git.Oid` also reads
+/// SHA-256 ids, which no answer to this client may hold.
+priv fn sha1_id(text: str) -> Option<git.Oid> {
+    if text.len() != 40 { return .None }
+    git.Oid.try_from_hex(text)
+}
+
+/// One object of a pack: its id is always the SHA-1 of its kind and data, computed here. Its
+/// data is read with `git.object.parse_commit`, `githttp.parse_tree` and `git.object.parse_tag`.
+pub struct githttp.Object {
+    priv id: git.Oid
+    priv kind: git.ObjectKind
+    priv data: Vec<u8>
+}
+
+/// The object of kind `kind` holding `data`, with its id.
+pub fn githttp.Object.new(kind: git.ObjectKind, move data: Vec<u8>) -> githttp.Object {
+    let id = git.Oid.hash_object(.Sha1, kind, data.view_of())
+    githttp.Object { id, kind, data }
+}
+
+pub fn githttp.Object.id(o: githttp.Object) -> git.Oid { o.id }
+
+pub fn githttp.Object.kind(o: githttp.Object) -> git.ObjectKind { o.kind }
+
+pub fn githttp.Object.data(o: githttp.Object) -> [u8] from { o } { o.data.view_of() }
+
+/// The object's data, taking it.
+pub fn githttp.Object.into_data(move o: githttp.Object) -> Vec<u8> {
+    let githttp.Object { data, .. } = o
+    data
+}

@@ -1,0 +1,75 @@
+/// What this client reads of commits and trees, and paths in a tree.
+namespace githttp
+
+/// The tree of the commit `o`: its first line, where git itself looks for it. The rest of the
+/// commit isn't read, so one whose author line is broken, as old ones are, still has its tree.
+/// For all of a commit there is `git.object.parse_commit`.
+pub fn githttp.commit_tree(o: githttp.Object) -> git.Oid fails { githttp.Error } {
+    if o.kind() != .Commit { fail githttp.protocol("expected a commit, got a ${o.kind().name()}") }
+    let data = o.data()
+    if data.len() < 46 || !std.slice.eq(data[0..5], b"tree "[..]) || data[45] != '\n' { fail githttp.protocol("a commit doesn't start with its tree") }
+    git.Oid.try_from_hex(data[5..45]) ?? fail githttp.protocol("a commit's tree isn't an object id")
+}
+
+/// The entries of the tree `o`, as `git.object.parse_tree` reads them: a name that is empty, `.`,
+/// `..` or `.git`, or that has a `/`, fails. A kind of entry that git doesn't have and a name
+/// given twice fail too: git never writes them, and one of two would hide the other. Names that
+/// aren't UTF-8 are left out, since `git.object.TreeEntry` can't hold them, and with them any
+/// name that has a U+FFFD, which stands for what isn't UTF-8.
+pub fn githttp.parse_tree(o: githttp.Object) -> Vec<git.object.TreeEntry> fails { githttp.Error } {
+    if o.kind() != .Tree { fail githttp.protocol("expected a tree, got a ${o.kind().name()}") }
+    let tree = git.object.parse_tree(.Sha1, o.data()) catch { e => fail githttp.protocol("a tree is broken: ${e}") }
+    let out: Vec<git.object.TreeEntry> = []
+    // Git sorts a tree's names, but not quite bytewise (a tree sorts as if it ended in `/`), so
+    // duplicates are looked for apart from that.
+    let names: Vec<str> = []
+    for e in tree.entries {
+        if !(e.is_file() || e.is_dir() || e.is_symlink() || e.is_gitlink()) { fail githttp.protocol("a tree entry has an unknown mode") }
+        if e.name.contains("\u{FFFD}") { continue }
+        names.push(e.name.clone())
+        out.push(e.clone())
+    }
+    names.sort()
+    for i in 1..names.len() {
+        if names[i - 1] == names[i] { fail githttp.protocol("a tree has two entries with one name") }
+    }
+    out
+}
+
+/// Whether `name` can be one segment of a path: not empty, `.` or `..`, and without `/` or NUL.
+pub fn githttp.is_safe_segment(name: [u8]) -> bool {
+    if name.len() == 0 { return false }
+    if name.len() == 1 && name[0] == '.' { return false }
+    if name.len() == 2 && name[0] == '.' && name[1] == '.' { return false }
+    for b in name {
+        if b == '/' || b == 0 { return false }
+    }
+    true
+}
+
+/// A path in a repository's tree: its segments, each one checked with `is_safe_segment`. The
+/// root has none.
+@derive(std.Eq, std.Show)
+pub struct githttp.Path {
+    priv segments: Vec<str>
+}
+
+/// The root of a tree.
+pub fn githttp.Path.root() -> githttp.Path { githttp.Path { segments: [] } }
+
+/// `text` as a path: segments joined by `/`, with no leading, trailing or doubled `/` (`""` is
+/// the root). A segment that `is_safe_segment` refuses fails `Missing(Path)`: no tree can hold it.
+pub fn githttp.Path.parse(text: str) -> githttp.Path fails { githttp.Error } {
+    if text.is_empty() { return githttp.Path.root() }
+    let segments: Vec<str> = []
+    for s in text.split("/") {
+        if !githttp.is_safe_segment(std.bytes.of_str(s).view_of()) { fail githttp.Error.Missing(.Path { path: text.clone() }) }
+        segments.push(s.clone())
+    }
+    githttp.Path { segments }
+}
+
+pub fn githttp.Path.segments(p: githttp.Path) -> [str] from { p } { p.segments.view_of() }
+
+/// The segments joined by `/`.
+pub fn githttp.Path.text(p: githttp.Path) -> str { std.text.join(p.segments, "/") }

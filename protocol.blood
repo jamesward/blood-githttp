@@ -119,15 +119,15 @@ priv fn check_status(repo: githttp.Repo, status: u16) fails { githttp.Error } {
 pub struct githttp.Ref {
     /// The whole name: `HEAD`, `refs/heads/main`, `refs/tags/v1`.
     pub name: str
-    pub id: githttp.ObjectId
+    pub id: git.Oid
     /// For an annotated tag, what it points at once every tag in the way is peeled.
-    pub peeled: Option<githttp.ObjectId> = .None
+    pub peeled: Option<git.Oid> = .None
     /// For a symbolic ref such as `HEAD`, the ref it points at.
     pub symref_target: Option<str> = .None
 }
 
 /// What the ref names once tags are peeled: a commit, unless a tag points at a tree or a blob.
-pub fn githttp.Ref.target(r: githttp.Ref) -> githttp.ObjectId { r.peeled.clone() ?? r.id.clone() }
+pub fn githttp.Ref.target(r: githttp.Ref) -> git.Oid { r.peeled ?? r.id }
 
 /// The ref named `name` exactly (a `ref-prefix` also lists longer names).
 pub fn githttp.find_ref(refs: [githttp.Ref], name: str) -> Option<githttp.Ref> {
@@ -168,14 +168,14 @@ pub fn githttp.parse_ls_refs(body: [u8]) -> Vec<githttp.Ref> fails { githttp.Err
         if line.starts_with("ERR ") { fail githttp.Error.Failed(.Remote { message: line[4..line.len()].clone() }) }
         let parts = line.split(" ")
         if parts.len() < 2 { fail githttp.protocol("an ls-refs line has no name") }
-        let id = githttp.ObjectId.parse(parts[0].clone()) ?? fail githttp.protocol("an ls-refs line has no object id")
+        let id = sha1_id(parts[0].clone()) ?? fail githttp.protocol("an ls-refs line has no object id")
         let r = githttp.Ref { name: parts[1].clone(), id }
         for i in 2..parts.len() {
             let a = parts[i].clone()
             if a.starts_with("symref-target:") {
                 r.symref_target = .Some(a[14..a.len()].clone())
             } else if a.starts_with("peeled:") {
-                r.peeled = .Some(githttp.ObjectId.parse(a[7..a.len()].clone()) ?? fail githttp.protocol("an ls-refs line has a bad peeled id"))
+                r.peeled = .Some(sha1_id(a[7..a.len()].clone()) ?? fail githttp.protocol("an ls-refs line has a bad peeled id"))
             }
         }
         refs.push(r)
@@ -205,7 +205,7 @@ pub fn githttp.Filter.spec(f: githttp.Filter) -> str {
 /// What to `fetch`.
 @derive(std.Eq, std.Show)
 pub struct githttp.FetchRequest {
-    pub wants: Vec<githttp.ObjectId>
+    pub wants: Vec<git.Oid>
     /// `deepen <n>`: no commits more than `n` below a wanted one.
     pub deepen: Option<u64> = .None
     pub filter: Option<githttp.Filter> = .None
@@ -215,13 +215,15 @@ pub struct githttp.FetchRequest {
 pub struct githttp.Fetched {
     pub pack: githttp.Pack
     /// The commits the server marked `shallow`: their parents weren't sent.
-    pub shallow: Vec<githttp.ObjectId>
+    pub shallow: Vec<git.Oid>
 }
 
 /// Fetches `request` from `remote` with `ofs-delta` and `no-progress` and without `thin-pack`,
 /// ending with `done` (no negotiation: nothing is had). Every limit of the remote applies.
 pub fn githttp.fetch(remote: githttp.Remote, request: githttp.FetchRequest) -> githttp.Fetched needs { githttp.Transport } fails { githttp.Error } {
     if request.wants.is_empty() { fail githttp.protocol("a fetch wants nothing") }
+    // The server's objects are named by SHA-1: it can't have one named by SHA-256.
+    for w in request.wants { if w.format() != .Sha1 { fail githttp.Error.Missing(.Object { id: w.to_hex() }) } }
     let body = command_start(remote, "fetch")?
     githttp.push_pkt_line(mut body, "no-progress")?
     githttp.push_pkt_line(mut body, "ofs-delta")?
@@ -230,7 +232,7 @@ pub fn githttp.fetch(remote: githttp.Remote, request: githttp.FetchRequest) -> g
         githttp.push_pkt_line(mut body, "deepen ${n}")?
     }
     if request.filter is .Some(f) { githttp.push_pkt_line(mut body, "filter ${f.spec()}")? }
-    for w in request.wants { githttp.push_pkt_line(mut body, "want ${w.hex}")? }
+    for w in request.wants { githttp.push_pkt_line(mut body, "want ${w}")? }
     githttp.push_pkt_line(mut body, "done")?
     githttp.push_flush(mut body)
     let reply = post(remote, move body)?
@@ -241,7 +243,7 @@ pub fn githttp.fetch(remote: githttp.Remote, request: githttp.FetchRequest) -> g
 /// each ended by a delimiter, then `packfile`, whose pkt-lines are side-band: channel 1 is the
 /// pack, 2 progress, 3 an error. The pack is parsed with `limits`.
 pub fn githttp.parse_fetch_response(body: [u8], limits: githttp.Limits) -> githttp.Fetched fails { githttp.Error } {
-    let shallow: Vec<githttp.ObjectId> = []
+    let shallow: Vec<git.Oid> = []
     let pack = std.bytes.Bytes.new()
     let at: u64 = 0
     loop {
@@ -264,7 +266,7 @@ pub fn githttp.parse_fetch_response(body: [u8], limits: githttp.Limits) -> githt
             let line = githttp.pkt_text(body, s, e)?
             if line.starts_with("ERR ") { fail remote_error(line[4..line.len()].clone()) }
             if section == "shallow-info" && line.starts_with("shallow ") {
-                shallow.push(githttp.ObjectId.parse(line[8..line.len()].clone()) ?? fail githttp.protocol("a shallow line has no object id"))
+                shallow.push(sha1_id(line[8..line.len()].clone()) ?? fail githttp.protocol("a shallow line has no object id"))
             }
         }
     }

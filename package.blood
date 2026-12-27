@@ -2,6 +2,8 @@ Package {
     name: "githttp"
     version: "0.1.0"
     deps: [
+        // Its `diff` and `walk` call native code; nothing here uses them, or the disk.
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
