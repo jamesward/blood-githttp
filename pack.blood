@@ -19,7 +19,7 @@ pub fn githttp.Pack.len(p: githttp.Pack) -> u64 { p.objects.len() }
 
 /// The object with id `id`.
 pub fn githttp.Pack.find(p: githttp.Pack, id: githttp.ObjectId) -> Option<view githttp.Object> from { p } {
-    let i = lower_bound(p.index, id)
+    let i = std.slice.partition_point(p.index) { e => e.0 < id }
     if i < p.index.len() && p.index[i].0 == id { return p.objects.get_view(p.index[i].1) }
     .None
 }
@@ -31,16 +31,6 @@ pub fn githttp.Pack.contains(p: githttp.Pack, id: githttp.ObjectId) -> bool { p.
 pub fn githttp.Pack.into_objects(move p: githttp.Pack) -> Vec<githttp.Object> {
     let githttp.Pack { objects, .. } = p
     objects
-}
-
-/// The first index in `index` whose id isn't less than `id`.
-priv fn lower_bound(index: [(githttp.ObjectId, u64)], id: githttp.ObjectId) -> u64 {
-    loop (lo: u64 = 0, hi: u64 = index.len()) {
-        if lo >= hi { break lo }
-        let mid = lo + (hi - lo) / 2
-        if index[mid].0 < id { continue(mid + 1, hi) }
-        continue(lo, mid)
-    }
 }
 
 /// What an entry is before deltas are resolved.
@@ -148,7 +138,7 @@ priv fn resolve(move entries: Vec<Entry>, limits: githttp.Limits, inflated_befor
         let base_id = objects[base_at].id.clone()
         let kind = objects[base_at].kind
         let deltas = std.mem.take(mut by_offset[i])
-        let from = lower_bound(by_id, base_id)
+        let from = std.slice.partition_point(by_id) { e => e.0 < base_id }
         for k in from..by_id.len() {
             if by_id[k].0 != base_id { break }
             deltas.push(by_id[k].1)

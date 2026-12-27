@@ -3,11 +3,11 @@ Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures
 
 ## Skills
 
-Follow the `zen-of-projects` Skill (its "Blood Projects" section); this file records only project facts and exceptions. For the Blood language, follow the `blood` Skill; for design, domain modeling, effects and testing strategy, follow `zen-of-james`. They come from the `skills` MCP server (in `.mcp.json` and `.kiro/settings/mcp.json`), which serves the `blood` Skill at the version of the `toolchain:` pin. Read the relevant ones before working.
+Follow the `zen-of-projects` Skill (its "Blood Projects" section); this file records only project facts and exceptions. For the Blood language, follow the `blood` Skill; for design, domain modeling, effects and testing strategy, follow `zen-of-james`. They come from the MCP servers in `.mcp.json`. Read the relevant ones before working.
 
 ## MCP
 
-`skills`, in `.mcp.json` (enabled in `.claude/settings.json`) and `.kiro/settings/mcp.json`. In Claude Code its tools may be deferred: load them with ToolSearch.
+`skills` and `blood-skill`, in `.mcp.json` (enabled in `.claude/settings.json`) and `.kiro/settings/mcp.json`. In Claude Code their tools may be deferred: load them with ToolSearch.
 
 ## Build and test
 
@@ -48,5 +48,4 @@ blood pkg fetch && blood check && blood lint && blood test
 
 ## Exceptions
 
-- The `skills` MCP URL names the `blood` Skill at 0.0.21, not the 0.0.23 the toolchain pins: no newer SkillsJar was published when this was set up. Move it to the pinned version once it's published.
 - The stand-in server is a second workspace member rather than part of `githttp`, so that consumers of `githttp` don't grant it `.Process`.

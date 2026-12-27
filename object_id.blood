@@ -27,22 +27,11 @@ pub fn githttp.ObjectId.parse(text: str) -> Option<githttp.ObjectId> {
 /// The id whose 20 raw bytes are `raw` (`raw.len()` must be 20).
 pub fn githttp.ObjectId.from_raw(raw: [u8]) -> Option<githttp.ObjectId> {
     if raw.len() != 20 { return .None }
-    .Some(githttp.ObjectId { hex: githttp.hex(raw) })
+    .Some(githttp.ObjectId { hex: std.enc.hex_str(raw) })
 }
 
 /// The 40 lowercase hex digits.
 pub fn githttp.ObjectId.hex(id: githttp.ObjectId) -> str { id.hex.clone() }
-
-priv const HEX: [u8; 16] = b"0123456789abcdef"
-
-priv fn githttp.hex(raw: [u8]) -> str {
-    let out = ""
-    for b in raw {
-        out.push_byte(HEX[(b >> 4).to_u64()] & 127)
-        out.push_byte(HEX[(b & 15).to_u64()] & 127)
-    }
-    out
-}
 
 /// What an object is.
 @derive(Copy, std.Eq, std.Show)
@@ -74,7 +63,7 @@ pub fn githttp.object_id(kind: githttp.ObjectKind, data: [u8]) -> githttp.Object
     h.update(head.view_of())
     h.update(data)
     let digest = h.finish()
-    githttp.ObjectId { hex: githttp.hex(digest[..]) }
+    githttp.ObjectId { hex: std.enc.hex_str(digest[..]) }
 }
 
 /// One object of a pack: its id is always the SHA-1 of its kind and data, computed here.

@@ -17,9 +17,8 @@ pub struct githttp.Commit {
 pub fn githttp.parse_commit(o: githttp.Object) -> githttp.Commit fails { githttp.Error } {
     if o.kind() != .Commit { fail githttp.protocol("expected a commit, got a ${o.kind().name()}") }
     let data = o.data()
-    let blank = find_pair(data, '\n', '\n')
-    let head_end = blank ?? data.len()
-    let message = if blank is .Some(b) { std.text.from_utf8_lossy(data[b + 2..data.len()]) } else { "" }
+    let head_end = std.bytes.find(data, 0, data.len(), b"\n\n")
+    let message = if head_end < data.len() { std.text.from_utf8_lossy(data[head_end + 2..data.len()]) } else { "" }
     let tree: Option<githttp.ObjectId> = .None
     let parents: Vec<githttp.ObjectId> = []
     let author = ""
@@ -49,15 +48,6 @@ pub fn githttp.parse_commit(o: githttp.Object) -> githttp.Commit fails { githttp
     }
     let t = tree ?? fail githttp.protocol("a commit has no tree")
     githttp.Commit { tree: t, parents, author, committer, message }
-}
-
-/// The first index of `a` followed by `b` in `data`.
-priv fn find_pair(data: [u8], a: u8, b: u8) -> Option<u64> {
-    if data.len() < 2 { return .None }
-    for i in 0..data.len() - 1 {
-        if data[i] == a && data[i + 1] == b { return .Some(i) }
-    }
-    .None
 }
 
 /// What a tree entry is.

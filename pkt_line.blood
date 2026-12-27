@@ -58,7 +58,7 @@ pub fn githttp.pkt_text(bytes: [u8], start: u64, end: u64) -> str fails { githtt
 pub fn githttp.push_pkt(mut out: std.bytes.Bytes, payload: [u8]) fails { githttp.Error } {
     let len = payload.len() + 4
     if len > MAX_PKT_LEN { fail githttp.protocol("a pkt-line would be longer than ${MAX_PKT_LEN}") }
-    for shift in [12u64, 8, 4, 0] { out.push_byte(HEX[(len >> shift) & 15]) }
+    out.push_hex(len, 4, .Lower)
     out.push_bytes(payload)
 }
 
