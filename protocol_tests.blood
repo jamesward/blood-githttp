@@ -104,6 +104,23 @@ test "repository URLs: http or https with a host, nothing else" {
     }
 }
 
+test "errors: a refused URL isn't repeated, a server's words are cleaned and cut" {
+    let refused = (try githttp.Repo.parse("https://user:s3cret@github.com/o/r")).err() ?? fail githttp.protocol("accepted")
+    assert !refused.message().contains("s3cret")
+    let err = pkts(["ERR a\u{1b}[2J\u{9b}b"])?
+    assert (try githttp.parse_ls_refs(err.view_of())).err() == .Some(githttp.Error.Failed(.Remote { message: "a [2J b" }))
+    let long = std.bytes.Bytes.new()
+    long.push_str("ERR ")
+    for _ in 0..2_000 { long.push_byte('x') }
+    let flood = std.bytes.Bytes.new()
+    githttp.push_pkt(mut flood, long.view_of())?
+    let said = (try githttp.parse_ls_refs(flood.view_of())).err() ?? fail githttp.protocol("accepted")
+    assert said.message().len() < 600
+    // `not our ref` means a missing object only when an object id follows.
+    let other = pkts(["ERR not our ref anything", "0000"])?
+    assert (try githttp.parse_fetch_response(other.view_of(), githttp.Limits {})).err() is .Some(.Failed(.Remote { .. }))
+}
+
 test "filters: their specs" {
     assert githttp.Filter.BlobNone.spec() == "blob:none"
     assert githttp.Filter.Tree(0).spec() == "tree:0"

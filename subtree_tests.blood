@@ -1,0 +1,79 @@
+namespace githttp
+
+/// A pack of the trees `trees`, each as it is.
+priv fn pack_of_trees(trees: [githttp.Object]) -> githttp.Pack fails { githttp.Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("PACK")
+    b.push_u32_be(2)
+    for shift in [24u64, 16, 8, 0] { b.push_byte(((trees.len() >> shift) & 0xff).to_u8()) }
+    for t in trees {
+        let size = t.data().len()
+        let rest = size >> 4
+        b.push_byte(if rest == 0 { 0x20 | (size & 15).to_u8() } else { 0xa0 | (size & 15).to_u8() })
+        while rest > 0 {
+            let more: u8 = if rest > 0x7f { 0x80 } else { 0 }
+            b.push_byte((rest & 0x7f).to_u8() | more)
+            rest >>= 7
+        }
+        b.push_bytes(std.compress.deflate.deflate_zlib(t.data()))
+    }
+    let digest = std.crypto.sha1(b.view_of())
+    b.push_bytes(digest[..])
+    githttp.parse_pack(b.view_of(), githttp.Limits {})?
+}
+
+/// The tree of `(mode, name, id)` entries, as they are.
+priv fn tree_of(entries: [(str, str, git.Oid)]) -> githttp.Object {
+    let out = std.bytes.Bytes.new()
+    for (mode, name, id) in entries {
+        out.push_str(mode)
+        out.push_byte(' ')
+        out.push_str(name)
+        out.push_byte(0)
+        for i in 0u64..20 { out.push_byte(id.byte(i)) }
+    }
+    githttp.Object.new(.Tree, std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn name_of(len: u64, last: u64) -> str {
+    let s = std.bytes.Bytes.new()
+    for _ in 0..len { s.push_byte('a') }
+    s.push_u64(last)
+    std.text.from_utf8_lossy(s.view_of())
+}
+
+priv fn some_id() -> git.Oid { git.Oid.hash_object(.Sha1, .Blob, b"x") }
+
+priv fn listing(trees: [githttp.Object], root: git.Oid, limits: githttp.Limits) -> Option<githttp.Error> fails { githttp.Error } {
+    (try list_files(pack_of_trees(trees)?, root, limits)).err()
+}
+
+test "subtree: a path longer than the limit is refused before it is made" {
+    let leaf = tree_of([("100644", name_of(3_000, 0), some_id())])
+    let fine = tree_of([("40000", name_of(1_000, 1), leaf.id())])
+    let long = tree_of([("40000", name_of(2_000, 2), leaf.id())])
+    let id_fine = fine.id()
+    assert listing([leaf.clone(), fine], id_fine, githttp.Limits {})? == .None
+    let id_long = long.id()
+    assert listing([leaf, long], id_long, githttp.Limits {})? == .Some(githttp.Error.TooLarge { limit: .PathBytes, max: 4_096 })
+}
+
+test "subtree: a tree held many times counts its bytes each time, whatever its entries are" {
+    let links: Vec<(str, str, git.Oid)> = []
+    for i in 0u64..10 { links.push(("120000", name_of(100_000, i), some_id())) }
+    let big = tree_of(links)
+    let dirs: Vec<(str, str, git.Oid)> = []
+    for i in 0u64..40 { dirs.push(("40000", name_of(1, i), big.id())) }
+    let root = tree_of(dirs)
+    let id_root = root.id()
+    assert listing([big, root], id_root, githttp.Limits {})? == .Some(githttp.Error.TooLarge { limit: .TreeBytes, max: 33_554_432 })
+}
+
+test "subtree: trees past the limit are refused before they are queued" {
+    let empty = githttp.Object.new(.Tree, [])
+    let dirs: Vec<(str, str, git.Oid)> = []
+    for i in 0u64..100 { dirs.push(("40000", name_of(1, i), empty.id())) }
+    let root = tree_of(dirs)
+    let id_root = root.id()
+    assert listing([empty, root], id_root, githttp.Limits { max_trees: 10 })? == .Some(githttp.Error.TooLarge { limit: .Trees, max: 10 })
+}

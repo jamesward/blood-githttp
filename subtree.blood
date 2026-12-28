@@ -22,7 +22,8 @@ pub struct githttp.File {
 /// 4. The blobs of its files, `limits.blob_batch` at a time, with no filter: those blobs alone.
 ///
 /// Symbolic links, submodules and names that aren't UTF-8 are left out. More than
-/// `max_files` files or `max_trees` trees fail `TooLarge` before any blob is fetched, and more
+/// `max_files` files, `max_trees` trees, `MAX_TREE_BYTES` of trees or a path longer than
+/// `MAX_PATH_BYTES` fail `TooLarge` before any blob is fetched, and more
 /// than `max_total_bytes` bytes as soon as the blobs that pass it arrive. A `path` that isn't a
 /// directory fails `Missing(Path)`.
 pub fn githttp.read_subtree(remote: githttp.Remote, commit: git.Oid, path: githttp.Path) -> Vec<githttp.File> needs { githttp.Transport } fails { githttp.Error } {
@@ -54,18 +55,27 @@ priv struct Listed {
 /// The files under `root`, every tree on the way read from `pack`.
 priv fn list_files(pack: githttp.Pack, root: git.Oid, limits: githttp.Limits) -> Vec<Listed> fails { githttp.Error } {
     let out: Vec<Listed> = []
-    // `(path of the tree, its id)`: trees still to read. Each one read counts, even one read
-    // before at another path, so a tree holding the same tree many times can't make this loop
-    // for long.
+    // `(path of the tree, its id)`: trees still to read. Each one counts, and its bytes, even
+    // one read before at another path: a tree can hold the same tree many times.
     let todo: Vec<(str, git.Oid)> = [("", root)]
     let read: u64 = 0
+    let tree_bytes: u64 = 0
     while (try todo.pop()).ok() is .Some((dir, id)) {
         read += 1
         if read > limits.max_trees { fail too_large(.Trees, limits.max_trees) }
         let t = pack.find(id) ?? fail githttp.protocol("the server didn't send tree ${id}")
+        let size = t.data().len()
+        if size > MAX_TREE_BYTES - tree_bytes { fail too_large(.TreeBytes, MAX_TREE_BYTES) }
+        tree_bytes += size
         for e in githttp.parse_tree(t)? {
+            if !e.is_dir() && !e.is_file() { continue }
+            // Checked before the path is made. `dir` is within the limit already.
+            let above = if dir.is_empty() { 0u64 } else { dir.len() + 1 }
+            if above > MAX_PATH_BYTES || e.name.len() > MAX_PATH_BYTES - above { fail too_large(.PathBytes, MAX_PATH_BYTES) }
             let p = if dir.is_empty() { e.name.clone() } else { "${dir}/${e.name}" }
             if e.is_dir() {
+                // Every tree waiting will be read: refuse before the list of them grows.
+                if read + todo.len() >= limits.max_trees { fail too_large(.Trees, limits.max_trees) }
                 todo.push((p, e.oid))
             } else if e.is_file() {
                 if out.len() >= limits.max_files { fail too_large(.Files, limits.max_files) }

@@ -226,3 +226,37 @@ test "pack: a delta's result counts against the limits, and a broken delta is re
         assert e.err() is .Some(.Failed(.Protocol { reason: "a delta is broken" }))
     }
 }
+
+/// A pack of an empty blob and `n` REF_DELTAs of it, each of which rebuilds it.
+priv fn rebuilding_deltas(n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("PACK")
+    b.push_u32_be(2)
+    let count: u64 = n + 1
+    for shift in [24u64, 16, 8, 0] { b.push_byte(((count >> shift) & 0xff).to_u8()) }
+    b.push_byte(0x30)
+    b.push_bytes(std.compress.deflate.deflate_zlib(b""))
+    let base = git.Oid.hash_object(.Sha1, .Blob, b"")
+    let delta = std.compress.deflate.deflate_zlib(b"\x00\x00")
+    for _ in 0..n {
+        b.push_byte(0x72)
+        for i in 0u64..20 { b.push_byte(base.byte(i)) }
+        b.push_bytes(delta.view_of())
+    }
+    for _ in 0u64..20 { b.push_byte(0) }
+    rechecksum(std.bytes.Bytes.into_vec(move b))
+}
+
+test "pack: deltas that rebuild their own base are each applied once, not once for each other" {
+    // Quadratic resolution takes minutes here.
+    let p = githttp.parse_pack(rebuilding_deltas(100_000), githttp.Limits {})?
+    assert p.len() == 100_001
+}
+
+test "pack: more objects than the limit are refused before any is read" {
+    // The header declares 500,001; nothing follows it that could be read.
+    let pack = rebuilding_deltas(0)
+    for (i, b) in [(8u64, 0u8), (9, 0x07), (10, 0xa1), (11, 0x21)] { pack[i] = b }
+    let r = try githttp.parse_pack(rechecksum(move pack), githttp.Limits {})
+    assert r.err() == .Some(githttp.Error.TooLarge { limit: .Objects, max: 500_000 })
+}

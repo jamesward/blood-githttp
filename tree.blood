@@ -12,10 +12,11 @@ pub fn githttp.commit_tree(o: githttp.Object) -> git.Oid fails { githttp.Error }
 }
 
 /// The entries of the tree `o`, as `git.object.parse_tree` reads them: a name that is empty, `.`,
-/// `..` or `.git`, or that has a `/`, fails. A kind of entry that git doesn't have and a name
+/// `..` or `.git`, or that has a `/`, fails, and so does one that macOS or Windows would take for
+/// `.git`. A kind of entry that git doesn't have and a name
 /// given twice fail too: git never writes them, and one of two would hide the other. Names that
 /// aren't UTF-8 are left out, since `git.object.TreeEntry` can't hold them, and with them any
-/// name that has a U+FFFD, which stands for what isn't UTF-8.
+/// name that has a U+FFFD, which stands for what isn't UTF-8. Names with a `\` are left out too.
 pub fn githttp.parse_tree(o: githttp.Object) -> Vec<git.object.TreeEntry> fails { githttp.Error } {
     if o.kind() != .Tree { fail githttp.protocol("expected a tree, got a ${o.kind().name()}") }
     let tree = git.object.parse_tree(.Sha1, o.data()) catch { e => fail githttp.protocol("a tree is broken: ${e}") }
@@ -24,8 +25,10 @@ pub fn githttp.parse_tree(o: githttp.Object) -> Vec<git.object.TreeEntry> fails 
     // duplicates are looked for apart from that.
     let names: Vec<str> = []
     for e in tree.entries {
+        if names_dot_git(e.name) { fail githttp.protocol("a tree has an entry named like .git") }
         if !(e.is_file() || e.is_dir() || e.is_symlink() || e.is_gitlink()) { fail githttp.protocol("a tree entry has an unknown mode") }
-        if e.name.contains("\u{FFFD}") { continue }
+        // A `\` separates directories on Windows: `..\x` would lead out of one.
+        if e.name.contains("\u{FFFD}") || e.name.contains("\\") { continue }
         names.push(e.name.clone())
         out.push(e.clone())
     }
@@ -34,6 +37,24 @@ pub fn githttp.parse_tree(o: githttp.Object) -> Vec<git.object.TreeEntry> fails 
         if names[i - 1] == names[i] { fail githttp.protocol("a tree has two entries with one name") }
     }
     out
+}
+
+/// Whether macOS or Windows would take `name` for `.git`, as git's `core.protectHFS` and
+/// `core.protectNTFS` see it: in any case, with code points HFS+ ignores, with the trailing
+/// dots and spaces or the `:stream` that NTFS drops, or as its short name `git~1`.
+priv fn names_dot_git(name: str) -> bool {
+    let n = name.lower()
+    for ignored in ["\u{200C}", "\u{200D}", "\u{200E}", "\u{200F}", "\u{202A}", "\u{202B}", "\u{202C}", "\u{202D}", "\u{202E}", "\u{206A}", "\u{206B}", "\u{206C}", "\u{206D}", "\u{206E}", "\u{206F}", "\u{FEFF}"] {
+        n = n.replace(ignored, "")
+    }
+    // What NTFS reads before a stream name or a `\`.
+    for end in [":", "\\"] {
+        n = n.split(end).get_cloned(0) ?? ""
+    }
+    let len = n.len()
+    while len > 0 && (n.byte(len - 1) == '.' || n.byte(len - 1) == ' ') { len -= 1 }
+    let stem: view str = n[0..len]
+    stem == ".git" || stem == "git~1"
 }
 
 /// Whether `name` can be one segment of a path: not empty, `.` or `..`, and without `/` or NUL.
