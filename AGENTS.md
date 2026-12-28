@@ -45,7 +45,8 @@ blood pkg fetch && blood check && blood lint && blood test
 
 A server, and whoever writes a repository's content, is the attacker (adversarial review, 2026-12). Keep:
 
-- Every bound has a refusal test: `githttp.Limits`, and the fixed `MAX_PACK_OBJECTS`, `MAX_TREE_BYTES` and `MAX_PATH_BYTES` (constants because more fields would make `Limits` too large to stay `Copy`).
+- Every bound has a refusal test: `githttp.Limits`, and the fixed `MAX_PACK_OBJECTS` and `MAX_TREE_BYTES`. `Limits` isn't `Copy`: past 64 bytes `blood lint` refuses that (`large_copy_struct`), so pass it by borrow and `.clone()` it to keep it.
+- `read_subtree` counts the files' paths toward `max_total_bytes` before any blob is fetched, and refuses a name past `max_segment_bytes` and a path past `max_path_bytes` before the path is made.
 - Work and memory are bounded across a whole operation, not per item: check before a path is built or a tree queued, count a tree each time it's read, apply each delta group once.
 - `parse_tree` refuses every spelling macOS or Windows takes for `.git`, and leaves out names with a `\`.
 - Errors don't repeat a refused URL, and a server's words go through `server_text`.

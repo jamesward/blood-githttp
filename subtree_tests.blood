@@ -48,14 +48,74 @@ priv fn listing(trees: [githttp.Object], root: git.Oid, limits: githttp.Limits) 
     (try list_files(pack_of_trees(trees)?, root, limits)).err()
 }
 
-test "subtree: a path longer than the limit is refused before it is made" {
-    let leaf = tree_of([("100644", name_of(3_000, 0), some_id())])
-    let fine = tree_of([("40000", name_of(1_000, 1), leaf.id())])
-    let long = tree_of([("40000", name_of(2_000, 2), leaf.id())])
+test "subtree: a name longer than the limit is refused before the path is made" {
+    let fine = tree_of([("100644", name_of(254, 0), some_id())])
     let id_fine = fine.id()
-    assert listing([leaf.clone(), fine], id_fine, githttp.Limits {})? == .None
-    let id_long = long.id()
-    assert listing([leaf, long], id_long, githttp.Limits {})? == .Some(githttp.Error.TooLarge { limit: .PathBytes, max: 4_096 })
+    assert listing([fine.clone()], id_fine, githttp.Limits {})? == .None
+    // One byte over, as a file and as a directory, at the top and below it.
+    let file = tree_of([("100644", name_of(255, 0), some_id())])
+    let id_file = file.id()
+    assert listing([file.clone()], id_file, githttp.Limits {})? == .Some(githttp.Error.TooLarge { limit: .SegmentBytes, max: 255 })
+    let dir = tree_of([("40000", name_of(255, 1), file.id())])
+    let id_dir = dir.id()
+    assert listing([file.clone(), dir], id_dir, githttp.Limits {})? == .Some(githttp.Error.TooLarge { limit: .SegmentBytes, max: 255 })
+    let above = tree_of([("40000", "a", file.id())])
+    let id_above = above.id()
+    assert listing([file, above], id_above, githttp.Limits {})? == .Some(githttp.Error.TooLarge { limit: .SegmentBytes, max: 255 })
+    // The finding: one directory name of 100,000 bytes.
+    let huge = tree_of([("40000", name_of(100_000, 0), fine.id())])
+    let id_huge = huge.id()
+    assert listing([fine, huge], id_huge, githttp.Limits {})? == .Some(githttp.Error.TooLarge { limit: .SegmentBytes, max: 255 })
+}
+
+/// `depth` directories of names of 251 bytes (252 from the tenth), the last holding a file named `f`, and the root's id.
+priv fn nested(depth: u64) -> (Vec<githttp.Object>, git.Oid) {
+    let trees: Vec<githttp.Object> = []
+    let below = tree_of([("100644", "f", some_id())])
+    for i in 0..depth {
+        let up = tree_of([("40000", name_of(250, i), below.id())])
+        trees.push(move below)
+        below = up
+    }
+    let id = below.id()
+    trees.push(move below)
+    (trees, id)
+}
+
+test "subtree: a path longer than the limit, of names within theirs, is refused before it is made" {
+    // 4 names of 251 bytes and `f`: a path of 1,009 bytes. With a fifth: 1,259.
+    let (four, id_four) = nested(4)
+    assert listing(four, id_four, githttp.Limits {})? == .None
+    let (five, id_five) = nested(5)
+    assert listing(five, id_five, githttp.Limits {})? == .Some(githttp.Error.TooLarge { limit: .PathBytes, max: 1_024 })
+    let (deep, id_deep) = nested(40)
+    assert listing(deep, id_deep, githttp.Limits {})? == .Some(githttp.Error.TooLarge { limit: .PathBytes, max: 1_024 })
+    assert listing(four, id_four, githttp.Limits { max_path_bytes: 1_008 })? == .Some(githttp.Error.TooLarge { limit: .PathBytes, max: 1_008 })
+    assert listing(five, id_five, githttp.Limits { max_path_bytes: 4_096 })? == .None
+}
+
+test "subtree: the files' paths count toward the total before any blob is fetched" {
+    // 100 files of 201- to 203-byte names under one of 201 bytes: over 40,000 bytes of paths.
+    let files: Vec<(str, str, git.Oid)> = []
+    for i in 0u64..100 { files.push(("100644", name_of(200, i), some_id())) }
+    let dir = tree_of(files)
+    let root = tree_of([("40000", name_of(200, 0), dir.id())])
+    let id_root = root.id()
+    let pack = pack_of_trees([dir, root])?
+    let (listed, path_bytes) = list_files(pack, id_root, githttp.Limits {})?
+    assert listed.len() == 100
+    let sum: u64 = 0
+    for f in listed { sum += f.path.len() }
+    assert path_bytes == sum && sum > 40_000
+    assert (try list_files(pack, id_root, githttp.Limits { max_total_bytes: sum }))?.1 == sum
+    assert (try list_files(pack, id_root, githttp.Limits { max_total_bytes: sum - 1 })).err() == .Some(githttp.Error.TooLarge { limit: .Bytes, max: sum - 1 })
+    // Directories' paths aren't counted: they aren't kept.
+    let empty = githttp.Object.new(.Tree, [])
+    let dirs: Vec<(str, str, git.Oid)> = []
+    for i in 0u64..100 { dirs.push(("40000", name_of(200, i), empty.id())) }
+    let only_dirs = tree_of(dirs)
+    let id_dirs = only_dirs.id()
+    assert listing([empty, only_dirs], id_dirs, githttp.Limits { max_total_bytes: 0 })? == .None
 }
 
 test "subtree: a tree held many times counts its bytes each time, whatever its entries are" {

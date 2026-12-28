@@ -65,9 +65,24 @@ links, submodules, names that aren't UTF-8 and names with a `\` are left out. A 
 Everything a server sends is untrusted. `githttp.Limits` bounds each HTTP response, each inflated
 object, the bytes one pack inflates to, the length of delta chains, and for `read_subtree` the
 files and trees counted from the trees before any blob is fetched, and the files' bytes as they
-arrive. A size a server declares is checked before anything is allocated for it. Three bounds are
-fixed: a pack holds at most 500,000 objects, and `read_subtree` reads at most 32 MiB of trees and
-paths of at most 4,096 bytes.
+arrive. A size a server declares is checked before anything is allocated for it. Two bounds are
+fixed: a pack holds at most 500,000 objects, and `read_subtree` reads at most 32 MiB of trees.
+
+| Field | Default | Bounds |
+|---|---|---|
+| `max_response_bytes` | 64 MiB | One HTTP response |
+| `max_object_bytes` | 32 MiB | One object, inflated or rebuilt from a delta |
+| `max_inflated_bytes` | 128 MiB | What one pack inflates to |
+| `max_delta_depth` | 4,095 | A chain of deltas |
+| `max_files` | 5,000 | `read_subtree`'s files, before any blob is fetched |
+| `max_trees` | 5,000 | `read_subtree`'s trees, each time one is read |
+| `max_total_bytes` | 32 MiB | `read_subtree`'s files together: their paths, before any blob is fetched, then their contents as they arrive |
+| `max_path_bytes` | 1,024 | A path below the directory, checked before it is made |
+| `max_segment_bytes` | 255 | A file or directory name, as most file systems allow |
+| `blob_batch` | 256 | Blobs asked for in one fetch |
+
+A directory's path isn't counted in `max_total_bytes`, since it isn't kept once its tree is read;
+those waiting are at most `max_trees` of at most `max_path_bytes` each.
 
 ## Errors
 

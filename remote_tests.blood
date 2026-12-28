@@ -433,6 +433,58 @@ test "remote: a hostile tree with names that lead out of the directory is refuse
     }
 }
 
+test "remote: a name or a path longer than its limit is refused before any blob is fetched" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("githttp-remote")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let dir = "${root}/p"
+        githttp.testing.init(dir)?
+        let blob = literally(dir, "blob", b"x\n")?
+        let file = literally(dir, "tree", raw_tree([("100644", "f", blob)]))?
+        // skills/<256 bytes>/f, then skills/ with 5 and 4 directories of 251-byte names over f.
+        let long = literally(dir, "tree", raw_tree([("40000", name_of(255, 0), file)]))?
+        let deep: Vec<git.Oid> = [file]
+        for i in 0u64..5 { deep.push(literally(dir, "tree", raw_tree([("40000", name_of(250, i), deep[deep.len() - 1])]))?) }
+        let commits: Vec<git.Oid> = []
+        for skills in [long, deep[5], deep[4]] {
+            let top = literally(dir, "tree", raw_tree([("40000", "skills", skills)]))?
+            let out = githttp.testing.sh(dir, "git commit-tree ${top.to_hex()} -m c")?
+            commits.push(sha1_id(std.text.from_utf8_lossy(out.view_of()).trim()) ?? fail std.NotFound {})
+            let _ = githttp.testing.sh(dir, "git update-ref refs/heads/c${commits.len()} ${commits[commits.len() - 1].to_hex()}")?
+        }
+        let seen = watched()
+        defer std.sync.Shared.release_mutex(move seen)
+        let rs = {
+            let (l, port) = githttp.testing.listen()?
+            defer std.sys.Net.close_quiet(move l)
+            provide { githttp.testing.UploadPack(root, githttp.testing.Options {}) } {
+                scope {
+                    let server = fork { try githttp.testing.serve(l) }
+                    defer std.tasks.Task.cancel(move server)
+                    provide { githttp.Transport.Live(local()), Watching(seen.share()) } {
+                        try {
+                            let remote = remote_at(port, "p", githttp.Limits {})?
+                            let skills = githttp.Path.parse("skills")?
+                            let segment = try githttp.read_subtree(remote, commits[0], skills)
+                            let path = try githttp.read_subtree(remote, commits[1], skills)
+                            let (_, _, posts) = snapshot(seen)
+                            let fine = githttp.read_subtree(remote, commits[2], skills)?
+                            (segment, path, posts, fine)
+                        }
+                    }
+                }
+            }
+        }
+        let (segment, path, posts, fine) = rs?
+        assert segment.err() == .Some(githttp.Error.TooLarge { limit: .SegmentBytes, max: 255 })
+        assert path.err() == .Some(githttp.Error.TooLarge { limit: .PathBytes, max: 1_024 })
+        // Each: commit, root tree, the subtree's trees. No blobs.
+        assert posts == 6
+        assert fine.len() == 1 && fine[0].path.len() == 4 * 251 + 4 + 1
+    }
+}
+
 test "remote: the stand-in serves <root>/<owner>/<name> at /<owner>/<name>, as GitHub lays them out" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let t = std.test.TempDir.with_prefix("githttp-owner")?

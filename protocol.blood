@@ -40,7 +40,7 @@ pub struct githttp.Remote {
 
 pub fn githttp.Remote.repo(r: githttp.Remote) -> githttp.Repo { r.repo.clone() }
 
-pub fn githttp.Remote.limits(r: githttp.Remote) -> githttp.Limits { r.limits }
+pub fn githttp.Remote.limits(r: githttp.Remote) -> githttp.Limits { r.limits.clone() }
 
 /// Reads `repo`'s capability advertisement (`GET <repo>/info/refs?service=git-upload-pack`).
 /// A server that doesn't speak protocol version 2 with `ls-refs` and with `fetch`'s `shallow`
@@ -71,7 +71,7 @@ pub fn githttp.connect(repo: githttp.Repo, limits: githttp.Limits) -> githttp.Re
     for needed in ["shallow", "filter"] {
         if !features.contains(needed) { fail githttp.Error.Failed(.Unsupported { reason: "the server's fetch doesn't offer ${needed}" }) }
     }
-    githttp.Remote { repo: repo.clone(), limits, object_format }
+    githttp.Remote { repo: repo.clone(), limits: limits.clone(), object_format }
 }
 
 /// The lines of a capability advertisement, without their `\n`; a leading `# service=` line

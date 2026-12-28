@@ -22,9 +22,10 @@ pub struct githttp.File {
 /// 4. The blobs of its files, `limits.blob_batch` at a time, with no filter: those blobs alone.
 ///
 /// Symbolic links, submodules and names that aren't UTF-8 are left out. More than
-/// `max_files` files, `max_trees` trees, `MAX_TREE_BYTES` of trees or a path longer than
-/// `MAX_PATH_BYTES` fail `TooLarge` before any blob is fetched, and more
-/// than `max_total_bytes` bytes as soon as the blobs that pass it arrive. A `path` that isn't a
+/// `max_files` files, `max_trees` trees, `MAX_TREE_BYTES` of trees, a name longer than
+/// `max_segment_bytes`, a path longer than `max_path_bytes`, or files' paths of more than
+/// `max_total_bytes` together fail `TooLarge` before any blob is fetched, and paths and contents
+/// of more than `max_total_bytes` as soon as the blobs that pass it arrive. A `path` that isn't a
 /// directory fails `Missing(Path)`.
 pub fn githttp.read_subtree(remote: githttp.Remote, commit: git.Oid, path: githttp.Path) -> Vec<githttp.File> needs { githttp.Transport } fails { githttp.Error } {
     let limits = remote.limits
@@ -41,8 +42,8 @@ pub fn githttp.read_subtree(remote: githttp.Remote, commit: git.Oid, path: githt
         tree = next ?? fail githttp.Error.Missing(.Path { path: path.text() })
     }
     let trees = githttp.fetch(remote, githttp.FetchRequest { wants: [tree], filter: .Some(.BlobNone) })?
-    let listed = list_files(trees.pack, tree, limits)?
-    read_blobs(remote, move listed)?
+    let (listed, path_bytes) = list_files(trees.pack, tree, limits)?
+    read_blobs(remote, move listed, path_bytes)?
 }
 
 /// A file whose blob isn't read yet.
@@ -52,9 +53,12 @@ priv struct Listed {
     blob: git.Oid
 }
 
-/// The files under `root`, every tree on the way read from `pack`.
-priv fn list_files(pack: githttp.Pack, root: git.Oid, limits: githttp.Limits) -> Vec<Listed> fails { githttp.Error } {
+/// The files under `root`, every tree on the way read from `pack`, and the bytes of their paths.
+priv fn list_files(pack: githttp.Pack, root: git.Oid, limits: githttp.Limits) -> (Vec<Listed>, u64) fails { githttp.Error } {
     let out: Vec<Listed> = []
+    // The files' paths, counted toward `max_total_bytes`. A directory's path is held only until
+    // its tree is read: those are bounded by `max_trees` times `max_path_bytes`.
+    let path_bytes: u64 = 0
     // `(path of the tree, its id)`: trees still to read. Each one counts, and its bytes, even
     // one read before at another path: a tree can hold the same tree many times.
     let todo: Vec<(str, git.Oid)> = [("", root)]
@@ -70,8 +74,15 @@ priv fn list_files(pack: githttp.Pack, root: git.Oid, limits: githttp.Limits) ->
         for e in githttp.parse_tree(t)? {
             if !e.is_dir() && !e.is_file() { continue }
             // Checked before the path is made. `dir` is within the limit already.
+            let name = e.name.len()
+            if name > limits.max_segment_bytes { fail too_large(.SegmentBytes, limits.max_segment_bytes) }
             let above = if dir.is_empty() { 0u64 } else { dir.len() + 1 }
-            if above > MAX_PATH_BYTES || e.name.len() > MAX_PATH_BYTES - above { fail too_large(.PathBytes, MAX_PATH_BYTES) }
+            let max_path = limits.max_path_bytes
+            if above > max_path || name > max_path - above { fail too_large(.PathBytes, max_path) }
+            if e.is_file() {
+                if above + name > limits.max_total_bytes - path_bytes { fail too_large(.Bytes, limits.max_total_bytes) }
+                path_bytes += above + name
+            }
             let p = if dir.is_empty() { e.name.clone() } else { "${dir}/${e.name}" }
             if e.is_dir() {
                 // Every tree waiting will be read: refuse before the list of them grows.
@@ -83,11 +94,11 @@ priv fn list_files(pack: githttp.Pack, root: git.Oid, limits: githttp.Limits) ->
             }
         }
     }
-    out
+    (out, path_bytes)
 }
 
-/// The files, with their blobs fetched a batch at a time.
-priv fn read_blobs(remote: githttp.Remote, move listed: Vec<Listed>) -> Vec<githttp.File> needs { githttp.Transport } fails { githttp.Error } {
+/// The files, with their blobs fetched a batch at a time; `path_bytes` of the total are their paths.
+priv fn read_blobs(remote: githttp.Remote, move listed: Vec<Listed>, path_bytes: u64) -> Vec<githttp.File> needs { githttp.Transport } fails { githttp.Error } {
     let limits = remote.limits
     let ids: Vec<git.Oid> = []
     for f in listed { ids.push(f.blob) }
@@ -96,7 +107,7 @@ priv fn read_blobs(remote: githttp.Remote, move listed: Vec<Listed>) -> Vec<gith
     let batch = if limits.blob_batch == 0 { 1 } else { limits.blob_batch }
     let datas: Vec<Option<Vec<u8>>> = []
     for _ in 0..listed.len() { datas.push(.None) }
-    let total: u64 = 0
+    let total = path_bytes
     let from: u64 = 0
     while from < ids.len() {
         let to = if ids.len() - from > batch { from + batch } else { ids.len() }
