@@ -18,7 +18,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
 
       # Installs the toolchain the workspace pins (`toolchain:`).
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
 
       - run: blood --version
       # The tests serve repositories with the runner's `git`.
