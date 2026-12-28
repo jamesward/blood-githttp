@@ -88,6 +88,13 @@ test "tree: names that could lead out of a directory, duplicates, unknown modes 
     assert bad_tree(tree_bytes([("100644", b"a/b"[..])]))
     assert bad_tree(tree_bytes([("40000", b"x"[..]), ("100644", b"x"[..])]))
     assert bad_tree(tree_bytes([("100644", b".git"[..])]))
+    assert bad_tree(tree_bytes([("40000", b".GIT"[..])]))
+    assert bad_tree(tree_bytes([("40000", b"Git~1"[..])]))
+    for name in [".git.", ".git ", ".git::$$INDEX_ALLOCATION", ".g\u{200C}it", ".git\\config"] {
+        assert bad_tree(tree_bytes([("40000", std.bytes.of_str(name).view_of())]))
+    }
+    let slashed = githttp.parse_tree(githttp.Object.new(.Tree, tree_bytes([("100644", b"..\\x"[..]), ("100644", b".gitignore"[..])])))?
+    assert slashed.len() == 1 && slashed[0].name == ".gitignore"
     assert bad_tree(tree_bytes([("20000", b"x"[..])]))
     assert bad_tree(tree_bytes([("644", b"x"[..])]))
     let cut = tree_bytes([("100644", b"x"[..])])

@@ -64,6 +64,7 @@ pub fn githttp.parse_pack(bytes: [u8], limits: githttp.Limits) -> githttp.Pack f
     }
     let digest = std.crypto.sha1(bytes[0..n - 20])
     if !std.slice.eq(digest[..], bytes[n - 20..n]) { fail githttp.protocol("a pack's checksum doesn't match") }
+    if count > MAX_PACK_OBJECTS { fail too_large(.Objects, MAX_PACK_OBJECTS) }
     let end = n - 20
     let entries: Vec<Entry> = []
     let scratch = std.compress.deflate.InflateScratch.new()
@@ -90,7 +91,9 @@ pub fn githttp.parse_pack(bytes: [u8], limits: githttp.Limits) -> githttp.Pack f
             _ => (Base.Whole(git.ObjectKind.from_pack_type(code) ?? fail githttp.protocol("a pack has an object of type ${code}")), after),
         }
         let data: Vec<u8> = []
-        let options = std.compress.deflate.Options { max_out: size, size_hint: size }
+        // The declared size isn't trusted with more than a small buffer up front.
+        let hint = if size < 65_536 { size } else { 65_536 }
+        let options = std.compress.deflate.Options { max_out: size, size_hint: hint }
         let got = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(bytes[data_at..end], options, mut scratch, mut data) catch {
             std.compress.deflate.Error.OutputTooLarge => fail githttp.protocol("an object inflates to more than its header declares"),
             _ => fail githttp.protocol("an object's zlib data is broken"),
@@ -130,6 +133,9 @@ priv fn resolve(move entries: Vec<Entry>, limits: githttp.Limits, inflated_befor
         }
     }
     by_id.sort_by { a, b => a.0.cmp(b.0) }
+    // Where each id's group of deltas in `by_id` starts, once the group has been applied: an
+    // object made again (a delta can rebuild its own base) mustn't walk the group again.
+    let applied: Vec<bool> = Vec.filled(by_id.len(), false)
     let inflated = inflated_before
     while (try ready.pop()).ok() is .Some((i, depth)) {
         let base_at = slot[i]
@@ -137,9 +143,12 @@ priv fn resolve(move entries: Vec<Entry>, limits: githttp.Limits, inflated_befor
         let kind = objects[base_at].kind
         let deltas = std.mem.take(mut by_offset[i])
         let from = std.slice.partition_point(by_id) { e => e.0 < base_id }
-        for k in from..by_id.len() {
-            if by_id[k].0 != base_id { break }
-            deltas.push(by_id[k].1)
+        if from < by_id.len() && by_id[from].0 == base_id && !applied[from] {
+            applied[from] = true
+            for k in from..by_id.len() {
+                if by_id[k].0 != base_id { break }
+                deltas.push(by_id[k].1)
+            }
         }
         for d in deltas {
             // An id the pack holds twice: its deltas were applied already.

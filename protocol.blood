@@ -9,18 +9,19 @@ pub struct githttp.Repo {
 }
 
 /// `url` as a repository: `http` or `https`, a host, no credentials, query or fragment, no
-/// space or control character; a trailing `/` is dropped. Anything else fails `Protocol`.
+/// space or control character; a trailing `/` is dropped. Anything else fails `Protocol`, without
+/// repeating the URL: a refused one may hold a password or a token.
 pub fn githttp.Repo.parse(url: str) -> githttp.Repo fails { githttp.Error } {
     let lower = url.lower()
-    let start = if lower.starts_with("https://") { 8u64 } else if lower.starts_with("http://") { 7u64 } else { fail githttp.protocol("a repository URL must be http or https: ${url}") }
+    let start = if lower.starts_with("https://") { 8u64 } else if lower.starts_with("http://") { 7u64 } else { fail githttp.protocol("a repository URL must be http or https") }
     for i in 0..url.len() {
         let b = url.byte(i)
-        if b <= 0x20 || b >= 0x7f || b == '?' || b == '#' || b == '\\' { fail githttp.protocol("not a repository URL: ${url}") }
+        if b <= 0x20 || b >= 0x7f || b == '?' || b == '#' || b == '\\' { fail githttp.protocol("not a repository URL") }
     }
     let rest: view str = url[start..]
     let slash = (try rest.find("/")).ok() ?? rest.len()
     let authority: view str = rest[0..slash]
-    if authority.is_empty() || authority.contains("@") || authority.starts_with(":") { fail githttp.protocol("not a repository URL: ${url}") }
+    if authority.is_empty() || authority.contains("@") || authority.starts_with(":") { fail githttp.protocol("not a repository URL") }
     let trimmed = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
     githttp.Repo { url: trimmed }
 }
@@ -48,7 +49,7 @@ pub fn githttp.connect(repo: githttp.Repo, limits: githttp.Limits) -> githttp.Re
     let reply = githttp.Transport.get("${repo.url}/info/refs?service=git-upload-pack", limits.max_response_bytes)?
     check_status(repo, reply.status)?
     if reply.content_type.trim().lower() != "application/x-git-upload-pack-advertisement" {
-        fail githttp.Error.Failed(.Unsupported { reason: "not a smart HTTP server (Content-Type ${reply.content_type})" })
+        fail githttp.Error.Failed(.Unsupported { reason: "not a smart HTTP server (Content-Type ${server_text(reply.content_type)})" })
     }
     let caps = githttp.parse_capabilities(reply.body.view_of())?
     let version = caps.get_view(0) ?? fail githttp.protocol("an empty capability advertisement")
@@ -61,7 +62,7 @@ pub fn githttp.connect(repo: githttp.Repo, limits: githttp.Limits) -> githttp.Re
         if key == "ls-refs" { ls_refs = true }
         if key == "fetch" { fetch_features = .Some(value.split(" ")) }
         if key == "object-format" {
-            if value != "sha1" { fail githttp.Error.Failed(.Unsupported { reason: "object format ${value}" }) }
+            if value != "sha1" { fail githttp.Error.Failed(.Unsupported { reason: "object format ${server_text(value)}" }) }
             object_format = true
         }
     }
@@ -90,7 +91,7 @@ pub fn githttp.parse_capabilities(body: [u8]) -> Vec<str> fails { githttp.Error 
         match p.pkt {
             .Data { start, end } => {
                 let line = githttp.pkt_text(body, start, end)?
-                if line.starts_with("ERR ") { fail githttp.Error.Failed(.Remote { message: line[4..line.len()].clone() }) }
+                if line.starts_with("ERR ") { fail githttp.Error.Failed(.Remote { message: server_text(line[4..line.len()].clone()) }) }
                 lines.push(line)
             },
             .Flush => break,
@@ -165,7 +166,7 @@ pub fn githttp.parse_ls_refs(body: [u8]) -> Vec<githttp.Ref> fails { githttp.Err
             fail githttp.protocol("an ls-refs response has a delimiter")
         }
         let line = githttp.pkt_text(body, start, end)?
-        if line.starts_with("ERR ") { fail githttp.Error.Failed(.Remote { message: line[4..line.len()].clone() }) }
+        if line.starts_with("ERR ") { fail githttp.Error.Failed(.Remote { message: server_text(line[4..line.len()].clone()) }) }
         let parts = line.split(" ")
         if parts.len() < 2 { fail githttp.protocol("an ls-refs line has no name") }
         let id = sha1_id(parts[0].clone()) ?? fail githttp.protocol("an ls-refs line has no object id")
@@ -254,7 +255,7 @@ pub fn githttp.parse_fetch_response(body: [u8], limits: githttp.Limits) -> githt
         if section.starts_with("ERR ") { fail remote_error(section[4..section.len()].clone()) }
         if section == "packfile" { break }
         if section != "acknowledgments" && section != "shallow-info" && section != "wanted-refs" {
-            fail githttp.protocol("a fetch response has a section \"${section}\"")
+            fail githttp.protocol("a fetch response has a section \"${server_text(section)}\"")
         }
         loop {
             let q = githttp.read_pkt(body, at)?
@@ -295,9 +296,34 @@ priv fn remote_error(message: str) -> githttp.Error {
     if message.contains("not our ref") {
         let words = message.trim().split(" ")
         let last = words.get_cloned(words.len() - 1) ?? ""
-        return githttp.Error.Missing(.Object { id: last })
+        if sha1_id(last) is .Some(_) { return githttp.Error.Missing(.Object { id: last }) }
     }
-    githttp.Error.Failed(.Remote { message: message.clone() })
+    githttp.Error.Failed(.Remote { message: server_text(message) })
+}
+
+/// The most bytes of a server's own words an error carries.
+priv const MAX_SERVER_TEXT: u64 = 500
+
+/// `text` from a server, fit for a log or a terminal: cut short, and with a space for each
+/// control character.
+priv fn server_text(text: str) -> str {
+    let cut = if text.len() > MAX_SERVER_TEXT { text.floor_char_boundary(MAX_SERVER_TEXT) } else { text.len() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < cut {
+        let b = text.byte(i)
+        if b < 0x20 || b == 0x7f {
+            out.push_byte(' ')
+        } else if b == 0xc2 && i + 1 < cut && text.byte(i + 1) < 0xa0 {
+            // U+0080 to U+009F, the second set of control characters.
+            out.push_byte(' ')
+            i += 1
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn command_start(remote: githttp.Remote, command: str) -> std.bytes.Bytes fails { githttp.Error } {
@@ -312,7 +338,7 @@ priv fn post(remote: githttp.Remote, move body: std.bytes.Bytes) -> Vec<u8> need
     let reply = githttp.Transport.post("${remote.repo.url}/git-upload-pack", std.bytes.Bytes.into_vec(move body), remote.limits.max_response_bytes)?
     check_status(remote.repo, reply.status)?
     if reply.content_type.trim().lower() != "application/x-git-upload-pack-result" {
-        fail githttp.Error.Failed(.Unsupported { reason: "not a smart HTTP server (Content-Type ${reply.content_type})" })
+        fail githttp.Error.Failed(.Unsupported { reason: "not a smart HTTP server (Content-Type ${server_text(reply.content_type)})" })
     }
     reply.body
 }

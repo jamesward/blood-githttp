@@ -41,6 +41,16 @@ blood pkg fetch && blood check && blood lint && blood test
 - Every README code example has a matching test in `readme_tests.blood`.
 - Keep `blood lint` free of findings in this workspace.
 
+## Hostile input
+
+A server, and whoever writes a repository's content, is the attacker (adversarial review, 2026-12). Keep:
+
+- Every bound has a refusal test: `githttp.Limits`, and the fixed `MAX_PACK_OBJECTS`, `MAX_TREE_BYTES` and `MAX_PATH_BYTES` (constants because more fields would make `Limits` too large to stay `Copy`).
+- Work and memory are bounded across a whole operation, not per item: check before a path is built or a tree queued, count a tree each time it's read, apply each delta group once.
+- `parse_tree` refuses every spelling macOS or Windows takes for `.git`, and leaves out names with a `\`.
+- Errors don't repeat a refused URL, and a server's words go through `server_text`.
+- Still open: `ls_refs` and capability lists are bounded only by `max_response_bytes`; `read_subtree` has no deadline of its own (one per exchange) and walks a caller's path of any depth; control characters in file names are passed on; SHA-1 collisions aren't detected.
+
 ## Maintenance routine
 
 `.factory/MAINTENANCE.md`, run by a scheduled routine.

@@ -31,10 +31,13 @@ pub enum githttp.Missing {
 pub enum githttp.Limit {
     Response
     Object
+    Objects
     Inflated
     DeltaDepth
     Files
     Trees
+    TreeBytes
+    PathBytes
     Bytes
 }
 
@@ -78,10 +81,13 @@ priv fn githttp.limit_name(l: githttp.Limit) -> str {
     match l {
         .Response => "response bytes",
         .Object => "object bytes",
+        .Objects => "objects per pack",
         .Inflated => "inflated bytes",
         .DeltaDepth => "delta chain depth",
         .Files => "file count",
         .Trees => "tree count",
+        .TreeBytes => "total tree bytes",
+        .PathBytes => "path bytes",
         .Bytes => "total file bytes",
     }
 }
@@ -90,6 +96,16 @@ priv fn githttp.limit_name(l: githttp.Limit) -> str {
 pub fn githttp.protocol(reason: str) -> githttp.Error { githttp.Error.Failed(.Protocol { reason: reason.clone() }) }
 
 priv fn githttp.too_large(limit: githttp.Limit, max: u64) -> githttp.Error { githttp.Error.TooLarge { limit, max } }
+
+/// The most objects one pack may hold: each costs memory besides its data.
+pub const MAX_PACK_OBJECTS: u64 = 500_000
+
+/// `read_subtree`: the most bytes the trees under the directory may have together, counted each
+/// time one is read: what bounds the work of listing them.
+pub const MAX_TREE_BYTES: u64 = 33_554_432
+
+/// `read_subtree`: the longest path below the directory, in bytes, of a file or directory.
+pub const MAX_PATH_BYTES: u64 = 4_096
 
 /// The bounds on what one remote may make this client receive, inflate and keep. Every
 /// response, pack and object is untrusted: a size a server declares is checked against these

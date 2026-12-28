@@ -57,15 +57,17 @@ each a protocol v2 `fetch`:
 4. Its files' blobs, `blob_batch` (256) at a time, with no filter: those blobs alone.
 
 It answers regular and executable files only, with their paths below the directory. Symbolic
-links, submodules and names that aren't UTF-8 are left out. A tree entry named `""`, `.` or `..`,
-`.git`, or with a `/`, fails the read.
+links, submodules, names that aren't UTF-8 and names with a `\` are left out. A tree entry named `""`, `.` or `..`,
+`.git` (or a name macOS or Windows would take for it), or with a `/`, fails the read.
 
 ## Limits
 
 Everything a server sends is untrusted. `githttp.Limits` bounds each HTTP response, each inflated
 object, the bytes one pack inflates to, the length of delta chains, and for `read_subtree` the
 files and trees counted from the trees before any blob is fetched, and the files' bytes as they
-arrive. A size a server declares is checked before anything is allocated for it.
+arrive. A size a server declares is checked before anything is allocated for it. Three bounds are
+fixed: a pack holds at most 500,000 objects, and `read_subtree` reads at most 32 MiB of trees and
+paths of at most 4,096 bytes.
 
 ## Errors
 
