@@ -27,10 +27,7 @@ pub fn githttp.read_pkt(bytes: [u8], at: u64) -> githttp.PktAt fails { githttp.E
     if at > bytes.len() || bytes.len() - at < 4 { fail githttp.protocol("a pkt-line is cut short") }
     let len: u64 = 0
     for i in at..at + 4 {
-        let c = bytes[i]
-        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else {
-            fail githttp.protocol("a pkt-line length isn't hex")
-        }
+        let d = std.enc.hex_nibble(bytes[i]) ?? fail githttp.protocol("a pkt-line length isn't hex")
         len = len * 16 + d.to_u64()
     }
     let next = at + 4

@@ -179,13 +179,7 @@ priv fn resolve(move entries: Vec<Entry>, limits: githttp.Limits, inflated_befor
 
 /// The index of the entry starting at `offset`.
 priv fn entry_at(entries: [Entry], offset: u64) -> Option<u64> {
-    let at = loop (lo: u64 = 0, hi: u64 = entries.len()) {
-        if lo >= hi { break lo }
-        let mid = lo + (hi - lo) / 2
-        if entries[mid].offset < offset { continue(mid + 1, hi) }
-        continue(lo, mid)
-    }
-    if at < entries.len() && entries[at].offset == offset { .Some(at) } else { .None }
+    (try std.slice.binary_search_by(entries) { e => e.offset.cmp(offset) }).ok()
 }
 
 /// An entry's type code, its size, and where what follows the header starts: the type in bits

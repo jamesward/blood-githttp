@@ -17,7 +17,7 @@ pub fn githttp.commit_tree(o: githttp.Object) -> git.Oid fails { githttp.Error }
 /// given twice fail too: git never writes them, and one of two would hide the other. Names that
 /// aren't UTF-8 are left out, since `git.object.TreeEntry` can't hold them, and with them any
 /// name that has a U+FFFD, which stands for what isn't UTF-8. Names with a `\` are left out too.
-pub fn githttp.parse_tree(o: githttp.Object) -> Vec<git.object.TreeEntry> fails { githttp.Error } {
+pub fn githttp.parse_tree(o: githttp.Object) -> git.object.Tree fails { githttp.Error } {
     if o.kind() != .Tree { fail githttp.protocol("expected a tree, got a ${o.kind().name()}") }
     let tree = git.object.parse_tree(.Sha1, o.data()) catch { e => fail githttp.protocol("a tree is broken: ${e}") }
     let out: Vec<git.object.TreeEntry> = []
@@ -36,7 +36,7 @@ pub fn githttp.parse_tree(o: githttp.Object) -> Vec<git.object.TreeEntry> fails 
     for i in 1..names.len() {
         if names[i - 1] == names[i] { fail githttp.protocol("a tree has two entries with one name") }
     }
-    out
+    git.object.Tree { entries: out }
 }
 
 /// Whether macOS or Windows would take `name` for `.git`, as git's `core.protectHFS` and

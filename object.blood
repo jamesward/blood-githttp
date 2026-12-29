@@ -5,7 +5,7 @@ namespace githttp
 /// `text` as a SHA-1 object id: exactly 40 hex digits, of either case. `git.Oid` also reads
 /// SHA-256 ids, which no answer to this client may hold.
 priv fn sha1_id(text: str) -> Option<git.Oid> {
-    if text.len() != 40 { return .None }
+    if text.len() != git.ObjectFormat.Sha1.hex_len() { return .None }
     git.Oid.try_from_hex(text)
 }
 
