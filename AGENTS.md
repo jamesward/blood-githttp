@@ -58,5 +58,8 @@ A server, and whoever writes a repository's content, is the attacker (adversaria
 
 ## Exceptions
 
-- This package only adds to Blood's `git`: use `git.Oid`, `git.ObjectKind`, `git.object` and `git.pack` rather than write them here. What stays, and why: `parse_pack`, since `git.pack` reads a pack only with its `.idx`, which a server doesn't send; `commit_tree`, since `git.object.parse_commit` refuses a commit whose author line is broken; `parse_tree`, which also refuses duplicate names and unknown modes.
+- This package only adds to Blood's `git`: use `git.Oid`, `git.ObjectKind`, `git.object` and `git.pack` rather than write them here. What stays, and why: `parse_pack`, since `git.pack` reads a pack only with its `.idx`, which a server doesn't send; `commit_tree`, since `git.object.parse_commit` refuses a commit whose author line is broken; `parse_tree` (returning `git.object.Tree`), which also refuses duplicate names, unknown modes and names macOS or Windows take for `.git`; `githttp.Object`, since `git.object.Object` has no id and ours computes it from the data; `githttp.Ref`, since `git.refs.Ref` holds a symbolic ref's target or its id, and `ls-refs` answers both for `HEAD`; `sha1_id`, since `git.Oid.parse` also takes SHA-256 ids.
+- `Repo.parse` checks a URL with `http.parse_url`, the client's own parser, and keeps only its refusal of a query and a fragment, which `http.parse_url` accepts.
+- The pack entry header and the `OFS_DELTA` distance are read here (`pack.blood`): they're git's own encodings, not LEB128 (`bind.read_uleb128`), and `git.pack` keeps its readers private.
+- `githttp.testing.listen` and `serve` stay beside `http.listen`/`http.serve_on`: `listen` binds loopback on a free port and answers the port, `serve` turns `http.serve_on`'s errors into one type for `fork`.
 - The stand-in server is a second workspace member rather than part of `githttp`, so that consumers of `githttp` don't grant it `.Process`.

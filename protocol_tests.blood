@@ -99,7 +99,7 @@ test "fetch response: errors are reported, broken responses refused" {
 test "repository URLs: http or https with a host, nothing else" {
     assert githttp.Repo.parse("https://github.com/o/r.git")?.url() == "https://github.com/o/r.git"
     assert githttp.Repo.parse("http://127.0.0.1:9/r/")?.url() == "http://127.0.0.1:9/r"
-    for bad in ["ftp://x/r", "https://", "https:///r", "https://u:p@github.com/r", "https://x/r?a", "https://x/r#a", "https://x/ r", "https://x/r\n", "github.com/r", "https://:80/r"] {
+    for bad in ["ftp://x/r", "https://", "https:///r", "https://u:p@github.com/r", "https://x/r?a", "https://x/r#a", "https://x/ r", "https://x/r\n", "github.com/r", "https://:80/r", "https://x/a\\b", "https://x:0/r", "https://x:99999/r", "https://x:abc/r", "https://[::1/r", "https://x/%zz"] {
         assert (try githttp.Repo.parse(bad)).is_err()
     }
 }
@@ -108,7 +108,10 @@ test "errors: a refused URL isn't repeated, a server's words are cleaned and cut
     let refused = (try githttp.Repo.parse("https://user:s3cret@github.com/o/r")).err() ?? fail githttp.protocol("accepted")
     assert !refused.message().contains("s3cret")
     let err = pkts(["ERR a\u{1b}[2J\u{9b}b"])?
-    assert (try githttp.parse_ls_refs(err.view_of())).err() == .Some(githttp.Error.Failed(.Remote { message: "a [2J b" }))
+    assert (try githttp.parse_ls_refs(err.view_of())).err() == .Some(githttp.Error.Failed(.Remote { message: "a\\x1b[2J\\u{009b}b" }))
+    // Characters that reorder or break a line in a terminal are shown, not passed on.
+    let bidi = pkts(["ERR ok\u{202E}txt.exe\u{2028}x"])?
+    assert (try githttp.parse_ls_refs(bidi.view_of())).err() == .Some(githttp.Error.Failed(.Remote { message: "ok\\u{202e}txt.exe\\u{2028}x" }))
     let long = std.bytes.Bytes.new()
     long.push_str("ERR ")
     for _ in 0..2_000 { long.push_byte('x') }

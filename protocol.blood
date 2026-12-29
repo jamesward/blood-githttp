@@ -8,20 +8,13 @@ pub struct githttp.Repo {
     priv url: str
 }
 
-/// `url` as a repository: `http` or `https`, a host, no credentials, query or fragment, no
-/// space or control character; a trailing `/` is dropped. Anything else fails `Protocol`, without
-/// repeating the URL: a refused one may hold a password or a token.
+/// `url` as a repository: a URL that Blood's HTTP client takes (`http.parse_url`: `http` or
+/// `https`, a host and a valid port, no credentials, space, control character or `\\`) with no
+/// query or fragment; a trailing `/` is dropped. Anything else fails `Protocol`, without repeating
+/// the URL: a refused one may hold a password or a token.
 pub fn githttp.Repo.parse(url: str) -> githttp.Repo fails { githttp.Error } {
-    let lower = url.lower()
-    let start = if lower.starts_with("https://") { 8u64 } else if lower.starts_with("http://") { 7u64 } else { fail githttp.protocol("a repository URL must be http or https") }
-    for i in 0..url.len() {
-        let b = url.byte(i)
-        if b <= 0x20 || b >= 0x7f || b == '?' || b == '#' || b == '\\' { fail githttp.protocol("not a repository URL") }
-    }
-    let rest: view str = url[start..]
-    let slash = (try rest.find("/")).ok() ?? rest.len()
-    let authority: view str = rest[0..slash]
-    if authority.is_empty() || authority.contains("@") || authority.starts_with(":") { fail githttp.protocol("not a repository URL") }
+    if url.contains("?") || url.contains("#") { fail githttp.protocol("not a repository URL") }
+    let _ = http.parse_url(url) catch { http.BadUrl { .. } => fail githttp.protocol("not an http or https repository URL") }
     let trimmed = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
     githttp.Repo { url: trimmed }
 }
@@ -103,8 +96,8 @@ pub fn githttp.parse_capabilities(body: [u8]) -> Vec<str> fails { githttp.Error 
 }
 
 priv fn split_cap(line: str) -> (str, str) {
-    let eq = (try line.find("=")).ok() ?? return (line.clone(), "")
-    (line[0..eq].clone(), line[eq + 1..line.len()].clone())
+    let p = std.text.split_once(line, "=") catch { NotFound => return (line.clone(), "") }
+    (p.before, p.after)
 }
 
 /// What a status means: 2xx is fine, 401, 404 and 410 that the repository isn't there (GitHub
@@ -304,26 +297,11 @@ priv fn remote_error(message: str) -> githttp.Error {
 /// The most bytes of a server's own words an error carries.
 priv const MAX_SERVER_TEXT: u64 = 500
 
-/// `text` from a server, fit for a log or a terminal: cut short, and with a space for each
-/// control character.
+/// `text` from a server, fit for a log or a terminal: cut short, and with each control,
+/// line-separator and BiDi character escaped (`std.text.escape_term_hazards`).
 priv fn server_text(text: str) -> str {
     let cut = if text.len() > MAX_SERVER_TEXT { text.floor_char_boundary(MAX_SERVER_TEXT) } else { text.len() }
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < cut {
-        let b = text.byte(i)
-        if b < 0x20 || b == 0x7f {
-            out.push_byte(' ')
-        } else if b == 0xc2 && i + 1 < cut && text.byte(i + 1) < 0xa0 {
-            // U+0080 to U+009F, the second set of control characters.
-            out.push_byte(' ')
-            i += 1
-        } else {
-            out.push_byte(b)
-        }
-        i += 1
-    }
-    std.text.from_utf8_lossy(out.view_of())
+    std.text.escape_term_hazards(text[0..cut].clone())
 }
 
 priv fn command_start(remote: githttp.Remote, command: str) -> std.bytes.Bytes fails { githttp.Error } {

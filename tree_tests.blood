@@ -54,19 +54,14 @@ priv fn tree_bytes(entries: [(str, [u8])]) -> Vec<u8> {
         out.push_byte(' ')
         out.push_bytes(name)
         out.push_byte(0)
-        for i in 0u64..20 {
-            let hex = raw.to_hex()
-            out.push_byte(hex_byte(hex.byte(i * 2)) * 16 + hex_byte(hex.byte(i * 2 + 1)))
-        }
+        for i in 0u64..20 { out.push_byte(raw.byte(i)) }
     }
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn hex_byte(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
-
 test "tree: every kind of entry is read, and a name that isn't UTF-8 is left out" {
     let t = githttp.Object.new(.Tree, tree_bytes([("100644", b"a.txt"[..]), ("100755", b"run"[..]), ("120000", b"link"[..]), ("40000", b"dir"[..]), ("160000", b"sub"[..]), ("100664", b"old"[..]), ("100644", b"\xff"[..]), ("100644", b"\xfe"[..])]))
-    let es = githttp.parse_tree(t)?
+    let es = githttp.parse_tree(t)?.entries
     assert es.len() == 6
     assert es[0].is_file() && !es[0].is_executable() && es[0].name == "a.txt"
     assert es[1].is_file() && es[1].is_executable()
@@ -75,7 +70,7 @@ test "tree: every kind of entry is read, and a name that isn't UTF-8 is left out
     assert es[4].is_gitlink()
     assert es[5].is_file() && !es[5].is_executable()
     assert es[0].oid.to_hex() == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
-    assert githttp.parse_tree(githttp.Object.new(.Tree, []))?.is_empty()
+    assert githttp.parse_tree(githttp.Object.new(.Tree, []))?.entries.is_empty()
 }
 
 priv fn bad_tree(move data: Vec<u8>) -> bool { (try githttp.parse_tree(githttp.Object.new(.Tree, move data))).is_err() }
@@ -93,7 +88,7 @@ test "tree: names that could lead out of a directory, duplicates, unknown modes 
     for name in [".git.", ".git ", ".git::$$INDEX_ALLOCATION", ".g\u{200C}it", ".git\\config"] {
         assert bad_tree(tree_bytes([("40000", std.bytes.of_str(name).view_of())]))
     }
-    let slashed = githttp.parse_tree(githttp.Object.new(.Tree, tree_bytes([("100644", b"..\\x"[..]), ("100644", b".gitignore"[..])])))?
+    let slashed = githttp.parse_tree(githttp.Object.new(.Tree, tree_bytes([("100644", b"..\\x"[..]), ("100644", b".gitignore"[..])])))?.entries
     assert slashed.len() == 1 && slashed[0].name == ".gitignore"
     assert bad_tree(tree_bytes([("20000", b"x"[..])]))
     assert bad_tree(tree_bytes([("644", b"x"[..])]))

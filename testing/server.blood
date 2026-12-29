@@ -74,7 +74,7 @@ priv fn safe_name(name: str) -> bool {
     if name.is_empty() || name.starts_with(".") { return false }
     for i in 0..name.len() {
         let c = name.byte(i)
-        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') { return false }
+        if !(std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-') { return false }
     }
     true
 }
@@ -121,9 +121,9 @@ pub fn githttp.testing.init(dir: str) needs { std.sys.Process, std.sys.Fs } fail
 /// Writes `data` to `<dir>/<path>`, making its directories.
 pub fn githttp.testing.write(dir: str, path: str, data: [u8]) needs { std.sys.Fs } fails { githttp.testing.ScriptFailed } {
     let full = "${dir}/${path}"
-    let slash = full.rfind("/") ?? 0
+    let parent = (std.path.parent_view(full) ?? "").clone()
     let done = try {
-        std.sys.Fs.make_dir_all(full[0..slash].clone())?
+        std.sys.Fs.make_dir_all(parent)?
         std.sys.Fs.write(full, data.to_vec())?
     }
     if done.is_err() { fail githttp.testing.ScriptFailed { script: "write", stderr: "can't write ${full}" } }

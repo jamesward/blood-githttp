@@ -35,11 +35,9 @@ pub fn githttp.read_subtree(remote: githttp.Remote, commit: git.Oid, path: githt
     for segment in path.segments {
         let got = githttp.fetch(remote, githttp.FetchRequest { wants: [tree], filter: .Some(.Tree(0)) })?
         let t = got.pack.find(tree) ?? fail githttp.protocol("the server didn't send tree ${tree}")
-        let next: Option<git.Oid> = .None
-        for e in githttp.parse_tree(t)? {
-            if e.is_dir() && e.name == segment { next = .Some(e.oid) }
-        }
-        tree = next ?? fail githttp.Error.Missing(.Path { path: path.text() })
+        let e = githttp.parse_tree(t)?.find(segment) ?? fail githttp.Error.Missing(.Path { path: path.text() })
+        if !e.is_dir() { fail githttp.Error.Missing(.Path { path: path.text() }) }
+        tree = e.oid
     }
     let trees = githttp.fetch(remote, githttp.FetchRequest { wants: [tree], filter: .Some(.BlobNone) })?
     let (listed, path_bytes) = list_files(trees.pack, tree, limits)?
@@ -71,7 +69,7 @@ priv fn list_files(pack: githttp.Pack, root: git.Oid, limits: githttp.Limits) ->
         let size = t.data().len()
         if size > MAX_TREE_BYTES - tree_bytes { fail too_large(.TreeBytes, MAX_TREE_BYTES) }
         tree_bytes += size
-        for e in githttp.parse_tree(t)? {
+        for e in githttp.parse_tree(t)?.entries {
             if !e.is_dir() && !e.is_file() { continue }
             // Checked before the path is made. `dir` is within the limit already.
             let name = e.name.len()
@@ -121,9 +119,7 @@ priv fn read_blobs(remote: githttp.Remote, move listed: Vec<Listed>, path_bytes:
             let n = o.data().len()
             if n > limits.max_total_bytes - total { fail too_large(.Bytes, limits.max_total_bytes) }
             total += n
-            let copy: Vec<u8> = Vec.with_capacity(n)
-            for b in o.data() { copy.push(b) }
-            datas[i] = .Some(copy)
+            datas[i] = .Some(o.data().to_vec())
         }
         from = to
     }
