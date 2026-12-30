@@ -15,23 +15,23 @@ It lists refs (`ls-refs`), fetches objects (`fetch`, with `deepen` and `filter`)
 (OFS_DELTA and REF_DELTA, SHA-1 checked), and reads one directory of
 a commit without downloading anything else but the commit and the trees on the way to it.
 
-In `package.blood` (or the `grants` of `workspace.blood`), with the grants its use of Blood's
-`git`, `http`, `http.tls` and `tls` needs (`git` brings `diff` and `walk`, which hold native code;
-this package calls neither):
+In `package.blood` (or the `grants` of `workspace.blood`), with Blood's `tls`, whose `tls.Tls`
+layer you provide, and the grants its use of Blood's `git`, `http` and `http.tls` needs (`git`
+brings `diff` and `walk`, which hold native code; this package calls neither):
 
 ```blood
 deps: [
     Dep { name: "githttp", source: .Git { url: "https://github.com/jamesward/blood-githttp", branch: "main" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Dep { name: "tls", source: .Blood, caps: [.Fs] }
 ]
 grants: [
-    Grant { via: ["githttp", "git"], caps: [.Env, .Fs] }
-    Grant { via: ["githttp", "git", "diff"], allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
-    Grant { via: ["githttp", "git", "walk"], caps: [.Env, .Fs], allow_ffi: true }
-    Grant { via: ["githttp", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Grant { via: ["githttp", "http.tls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Grant { via: ["githttp", "tls"], caps: [.Fs] }
-    Grant { via: ["githttp", "http", "schedule"], caps: [.Clock] }
-    Grant { via: ["githttp", "http", "tls.io"], caps: [.Fs, .Net] }
+    Grant { via: ["githttp", "git"], source: .Blood, caps: [.Env, .Fs] }
+    Grant { via: ["githttp", "git", "diff"], source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+    Grant { via: ["githttp", "git", "walk"], source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    Grant { via: ["githttp", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["githttp", "http.tls"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["githttp", "http", "schedule"], source: .Blood, caps: [.Clock] }
+    Grant { via: ["githttp", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
 ]
 ```
 
@@ -46,9 +46,11 @@ fn read_skills(url: str) -> Vec<githttp.File> needs { githttp.Transport } fails 
 }
 ```
 
-Provide `githttp.Transport.Live(githttp.HttpConfig {})` (it needs `std.sys.Net`, `Poll`, `Clock`,
-`Random`, `TlsRoots` and `Dns`, all in `std.sys.Host`). `read_subtree` makes these requests,
-each a protocol v2 `fetch`:
+Provide `githttp.Transport.Live(githttp.HttpConfig {})`. It needs `std.sys.Net`, `Poll`, `Clock`,
+`Random`, `TlsRoots` and `Dns`, all in `std.sys.Host`, and a `tls.Tls` layer for HTTPS, such as
+`tls.Unaudited`, provided once at `main` or test scope:
+`provide { std.sys.Host, tls.Unaudited, githttp.Transport.Live(githttp.HttpConfig {}) } { ... }`.
+`read_subtree` makes these requests, each a protocol v2 `fetch`:
 
 1. The commit, with `deepen 1` and `filter tree:0`: the commit alone.
 2. For each segment of the path, the tree reached so far, with `filter tree:0`: that tree alone

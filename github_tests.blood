@@ -4,7 +4,7 @@ namespace githttp
 priv fn github_on() -> bool needs { std.sys.Env } { std.sys.Env.var("GITHTTP_GITHUB") == .Some("1") }
 
 test "github: protocol v2 with tree:0 and blob:none, and one directory read alone (GITHTTP_GITHUB=1)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         if !github_on() { return }
         let r = provide { githttp.Transport.Live(githttp.HttpConfig {}) } {
             try {

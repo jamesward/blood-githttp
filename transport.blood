@@ -35,9 +35,10 @@ pub struct githttp.HttpConfig {
 /// The `User-Agent` sent.
 pub const USER_AGENT: str = "githttp/0.1"
 
-/// Blood's HTTP client, with its TLS 1.3 (`http.tls.Live`) for HTTPS. Redirects aren't
+/// Blood's HTTP client, with `http.tls.Live` over the caller's `tls.Tls` (for example
+/// `tls.Unaudited`, provided once at `main` or test scope) for HTTPS. Redirects aren't
 /// followed: a 3xx is answered.
-pub layer githttp.Transport.Live(config: githttp.HttpConfig): githttp.Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+pub layer githttp.Transport.Live(config: githttp.HttpConfig): githttp.Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     fn get(url: str, max_bytes: u64) -> githttp.Reply fails { githttp.Error } {
         let req = header(http.ClientRequest.get(url), "Accept", "*/*")?
         provide { http.tls.Live, http.DnsLookup } { exchange(config, move req, max_bytes)? }

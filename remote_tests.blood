@@ -66,7 +66,7 @@ priv fn file_text(files: [githttp.File], path: str) -> Option<str> {
 }
 
 test "remote: refs, then the skills/ directory alone, against git upload-pack over HTTP" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let t = std.test.TempDir.with_prefix("githttp-remote")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.path()
@@ -128,7 +128,7 @@ priv fn remote_at(port: u16, name: str, limits: githttp.Limits) -> githttp.Remot
 }
 
 test "remote: a server sends what is wanted even when a filter would leave it out" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let t = std.test.TempDir.with_prefix("githttp-remote")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.path()
@@ -167,7 +167,7 @@ test "remote: a server sends what is wanted even when a filter would leave it ou
 }
 
 test "remote: what isn't there is told apart from what failed" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let t = std.test.TempDir.with_prefix("githttp-remote")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.path()
@@ -211,7 +211,7 @@ test "remote: what isn't there is told apart from what failed" {
 }
 
 test "remote: a server without protocol version 2, or without filter, is refused" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let t = std.test.TempDir.with_prefix("githttp-remote")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.path()
@@ -248,7 +248,7 @@ test "remote: a server without protocol version 2, or without filter, is refused
 }
 
 test "remote: limits on files and trees stop a read before any blob is fetched, and on bytes as blobs arrive" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let t = std.test.TempDir.with_prefix("githttp-remote")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.path()
@@ -376,7 +376,7 @@ priv fn literally(dir: str, kind: str, data: [u8]) -> git.Oid needs { std.sys.Pr
 }
 
 test "remote: a hostile tree with names that lead out of the directory is refused, never written as a path" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let t = std.test.TempDir.with_prefix("githttp-remote")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.path()
@@ -433,7 +433,7 @@ test "remote: a hostile tree with names that lead out of the directory is refuse
 }
 
 test "remote: a name or a path longer than its limit is refused before any blob is fetched" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let t = std.test.TempDir.with_prefix("githttp-remote")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.path()
@@ -485,7 +485,7 @@ test "remote: a name or a path longer than its limit is refused before any blob 
 }
 
 test "remote: the stand-in serves <root>/<owner>/<name> at /<owner>/<name>, as GitHub lays them out" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let t = std.test.TempDir.with_prefix("githttp-owner")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.path()
