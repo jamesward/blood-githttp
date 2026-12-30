@@ -9,7 +9,7 @@ priv fn read_skills(url: str) -> Vec<githttp.File> needs { githttp.Transport } f
 }
 
 test "readme: the example reads skills/ from a stand-in server" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let t = std.test.TempDir.with_prefix("githttp-readme")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.path()
