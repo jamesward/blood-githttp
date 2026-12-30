@@ -25,7 +25,7 @@ blood pkg fetch && blood check && blood lint && blood test
 - `pkt_line.blood`: pkt-line reading and writing.
 - `pack.blood`: `githttp.parse_pack`, `githttp.Pack`.
 - `tree.blood`: `githttp.commit_tree`, `githttp.parse_tree`, `githttp.Path`, `githttp.is_safe_segment`.
-- `transport.blood`: the `githttp.Transport` service and `githttp.Transport.Live`.
+- `transport.blood`: the `githttp.Transport` service and `githttp.Transport.Live`, which needs the caller's `tls.Tls`.
 - `protocol.blood`: `githttp.Repo`, `connect`, `ls_refs`, `fetch` and their parsers.
 - `subtree.blood`: `githttp.read_subtree`.
 - `testing/server.blood`: `githttp.testing.UploadPack` and the helpers that build test repositories.
@@ -39,6 +39,7 @@ blood pkg fetch && blood check && blood lint && blood test
 - An error that means "not there" is `Missing`; don't fold it into `Failed`, callers drop cached data on it.
 - Test repositories set `commit.gpgsign false` and `tag.gpgsign false`, and `githttp.testing.sh` ignores the user's git configuration (`GIT_CONFIG_GLOBAL=/dev/null`): a test that hangs on `git tag` is a signing prompt.
 - Every README code example has a matching test in `readme_tests.blood`.
+- `githttp.Transport.Live` takes `tls.Tls` from its caller and doesn't provide one: the TLS backend is the program's choice. Tests provide `tls.Unaudited` once, in their root `provide` (it scopes its handles per `provide` block).
 - Keep `blood lint` free of findings in this workspace.
 
 ## Hostile input
